@@ -38,9 +38,11 @@ db.sqlite3
 # Static files (generated)
 staticfiles/
 static/css/tailwind-output.css
+node_modules/
 
 # Media files (user uploads)
 media/
+private_media/
 
 # IDE
 .vscode/

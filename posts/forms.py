@@ -56,7 +56,7 @@ class MultipleFileField(forms.FileField):
 class BaseContentEditorForm(StyledFormMixin, forms.Form):
     title = forms.CharField(label="标题", max_length=255, required=True)
     slug = forms.SlugField(
-        label="URL 别名（slug）", max_length=255, required=False,
+        label="URL 别名（slug）", max_length=50, required=False,
         help_text="留空自动生成。新建流程遇到重复 slug 会提示，不会覆盖已有内容。",
     )
     description = forms.CharField(

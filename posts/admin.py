@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-import re
-from datetime import datetime
-from pathlib import Path
-
 from django import forms
-from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
@@ -15,18 +10,16 @@ from django.db.models import Count, Max, Q
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
-from django.utils.text import slugify
 from taggit.admin import TagAdmin as BaseTagAdmin
 from taggit.models import Tag
-from taggit.utils import parse_tags
 from unfold.admin import ModelAdmin, StackedInline
 from unfold.decorators import display
 from unfold.forms import AdminPasswordChangeForm, UserChangeForm, UserCreationForm
-import yaml
 
-from .models import Post, Project, ProjectMedia, Series, compute_content_hash, generate_unique_slug
 from .forms import ProjectMediaModelForm, ProjectModelForm
-from .services import ALLOWED_IMAGE_EXTENSIONS, extract_zip_safely, rewrite_image_paths
+from .html_import import sanitize_project_html
+from .models import Post, Project, ProjectMedia, Series
+from .storage import privatize_post_media, publish_post_media
 
 # ---------------------------------------------------------------------------
 # Unregister and re-register with Unfold styling
@@ -77,13 +70,23 @@ class TagAdmin(BaseTagAdmin, ModelAdmin):
 # ---------------------------------------------------------------------------
 @admin.action(description="发布选中的文章")
 def make_published(modeladmin, request, queryset):
-    count = queryset.update(published=True)
+    count = 0
+    for post in queryset:
+        post.published = True
+        post.save(update_fields=["published", "updated_at"])
+        publish_post_media(post)
+        count += 1
     modeladmin.message_user(request, f"成功发布 {count} 篇文章")
 
 
 @admin.action(description="设为草稿")
 def make_unpublished(modeladmin, request, queryset):
-    count = queryset.update(published=False)
+    count = 0
+    for post in queryset:
+        post.published = False
+        post.save(update_fields=["published", "updated_at"])
+        privatize_post_media(post)
+        count += 1
     modeladmin.message_user(request, f"已将 {count} 篇文章设为草稿")
 
 
@@ -168,13 +171,6 @@ class SeriesAdmin(ModelAdmin):
 # Post Admin Form
 # ---------------------------------------------------------------------------
 class PostAdminForm(forms.ModelForm):
-    upload_file = forms.FileField(
-        required=False,
-        label="上传文件",
-        help_text="支持 .md 文件或包含 md+图片的 .zip 文件",
-        widget=forms.FileInput(attrs={"accept": ".md,.zip"}),
-    )
-
     class Meta:
         model = Post
         fields = "__all__"
@@ -189,156 +185,6 @@ class PostAdminForm(forms.ModelForm):
             choice for choice in Post.CATEGORY_CHOICES if choice[0] != "projects"
         ]
         self.fields["date"].initial = timezone.now()
-        for field_name in ("title", "slug", "content", "date", "category"):
-            if field_name in self.fields:
-                self.fields[field_name].required = False
-        self._upload_warnings: list[str] = []
-        self._tags_str = ""
-
-    def clean(self):
-        cleaned = super().clean()
-        upload_file = cleaned.get("upload_file")
-        
-        if upload_file:
-            filename = upload_file.name.lower()
-            if filename.endswith(".zip"):
-                self._process_zip(upload_file, cleaned)
-            elif filename.endswith(".md"):
-                self._process_md(upload_file, cleaned)
-            else:
-                raise forms.ValidationError("不支持的文件格式，请上传 .md 或 .zip 文件")
-        
-        for field_name in ("title", "content", "date", "category"):
-            if not cleaned.get(field_name):
-                if field_name == "date":
-                    cleaned["date"] = timezone.now()
-                elif field_name == "category":
-                    cleaned["category"] = "engineering"
-                elif not upload_file:
-                    self.add_error(field_name, "此字段是必填项")
-        if not cleaned.get("slug") and cleaned.get("title"):
-            cleaned["slug"] = generate_unique_slug(cleaned["title"])
-        return cleaned
-
-    # -- file processors ---------------------------------------------------
-
-    def _process_md(self, file, cleaned):
-        try:
-            text = file.read().decode("utf-8")
-            self._parse_markdown(text, cleaned)
-        except Exception as e:
-            raise forms.ValidationError(f"解析 Markdown 文件失败: {e}")
-
-    def _process_zip(self, file, cleaned):
-        import tempfile
-        import zipfile
-
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                temp_path = Path(tmp)
-                md_path, images, warnings = extract_zip_safely(file, temp_path)
-                self._upload_warnings.extend(warnings)
-                
-                if not md_path:
-                    raise forms.ValidationError("ZIP 文件中未找到 .md 文件")
-                
-                text = md_path.read_text(encoding="utf-8")
-                self._parse_markdown(text, cleaned)
-                
-                if images:
-                    slug = cleaned.get("slug") or generate_unique_slug(
-                        cleaned.get("title", "untitled")
-                    )
-                    new_content, missing = rewrite_image_paths(
-                        cleaned["content"], slug, temp_path, images,
-                    )
-                    cleaned["content"] = new_content
-                    if missing:
-                        self._upload_warnings.append(
-                            f"以下图片引用未在 ZIP 中找到: {', '.join(missing)}"
-                        )
-        
-        except zipfile.BadZipFile:
-            raise forms.ValidationError("无效的 ZIP 文件")
-        except forms.ValidationError:
-            raise
-        except Exception as e:
-            raise forms.ValidationError(f"处理 ZIP 文件失败: {e}")
-
-    def _parse_markdown(self, text: str, cleaned):
-        from .services import clean_notion_filename, extract_title_from_markdown
-
-        FRONT_MATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.DOTALL)
-        m = FRONT_MATTER_RE.match(text)
-        
-        if m:
-            fm_raw, body = m.groups()
-            meta = yaml.safe_load(fm_raw) or {}
-            
-            if meta.get("title"):
-                cleaned["title"] = meta["title"]
-            if meta.get("description"):
-                cleaned["description"] = meta["description"]
-            if meta.get("date"):
-                date = datetime.fromisoformat(str(meta["date"]))
-                if timezone.is_naive(date):
-                    date = timezone.make_aware(date)
-                cleaned["date"] = date
-            if meta.get("category"):
-                raw_cat = meta["category"]
-                cat_map = {"tech": "engineering", "paper": "research"}
-                cleaned["category"] = cat_map.get(raw_cat, raw_cat)
-            
-            raw_slug = str(meta.get("slug") or "").strip()
-            if raw_slug:
-                slug = slugify(raw_slug)
-                if not slug:
-                    slug = generate_unique_slug(meta.get("title") or cleaned.get("title", ""))
-                cleaned["slug"] = slug
-            else:
-                cleaned["slug"] = generate_unique_slug(
-                    meta.get("title") or cleaned.get("title", "")
-                )
-            
-            cleaned["content"] = body.strip()
-            
-            tags = meta.get("tags", [])
-            if isinstance(tags, list):
-                self._tags_str = ", ".join(str(t) for t in tags)
-            else:
-                self._tags_str = str(tags) if tags else ""
-        else:
-            cleaned["content"] = text.strip()
-            title = extract_title_from_markdown(text)
-            if title and not cleaned.get("title"):
-                cleaned["title"] = title
-            if not cleaned.get("date"):
-                cleaned["date"] = timezone.now()
-            if not cleaned.get("category"):
-                cleaned["category"] = "engineering"
-            if cleaned.get("title") and not cleaned.get("slug"):
-                cleaned["slug"] = generate_unique_slug(cleaned["title"])
-            self._upload_warnings.append("未检测到 YAML front matter，已从内容自动提取元数据")
-        
-        content_hash = compute_content_hash(cleaned["content"])
-        existing = (
-            Post.objects.filter(content_hash=content_hash)
-            .exclude(slug=cleaned.get("slug", ""))
-            .first()
-        )
-        if existing:
-            self._upload_warnings.append(
-                f"警告: 发现内容相同的文章「{existing.title}」(slug: {existing.slug})"
-            )
-
-    def save(self, commit=True):
-        instance = super().save(commit=False)
-        if commit:
-            instance.save()
-            if self._tags_str:
-                instance.tags.set(parse_tags(self._tags_str))
-            self.save_m2m()
-        return instance
 
 
 # ---------------------------------------------------------------------------
@@ -446,11 +292,17 @@ class PostAdmin(ModelAdmin):
         return redirect("admin_upload")
 
     def save_model(self, request, obj, form, change):
+        if obj.category == "projects" and obj.project_content_mode == "html":
+            obj.content = sanitize_project_html(obj.content)
         super().save_model(request, obj, form, change)
-        if hasattr(form, "_upload_warnings") and form._upload_warnings:
-            from django.contrib import messages
-            for warning in form._upload_warnings:
-                messages.warning(request, warning)
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        obj = form.instance
+        if obj.published:
+            publish_post_media(obj)
+        else:
+            privatize_post_media(obj)
 
 
 @admin.register(Project)

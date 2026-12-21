@@ -17,6 +17,7 @@ import tempfile
 import uuid
 import warnings as python_warnings
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
@@ -54,6 +55,19 @@ _CLASS_TAGS = {
 _DROP_WITH_CONTENTS = {
     "head", "script", "style", "iframe", "object", "embed", "title",
     "template", "noscript",
+}
+# HTML5 lets authors omit ``</head>`` (and even ``<body>``).  Both the sanitizer
+# and the metadata parser treat the document head as a dropped container, but
+# they still have to end it at the same places a browser would: body-level
+# markup or non-whitespace text implicitly closes an open head.  ``title``,
+# ``noscript`` and ``template`` may contain nested tags for Python's
+# ``HTMLParser`` (which only treats script/style as CDATA), so inside the head
+# they need their own scope and must not be mistaken for body-level markup.
+_HEAD_VOID_TAGS = {"base", "basefont", "bgsound", "link", "meta"}
+_HEAD_SCOPE_TAGS = {"title", "noscript", "template"}
+_HEAD_ALLOWED_TAGS = _HEAD_VOID_TAGS | _HEAD_SCOPE_TAGS
+_IGNORED_SUBTREE_TAGS = {
+    "script", "style", "iframe", "object", "template", "noscript",
 }
 _VOID_TAGS = {"br", "hr", "img", "source"}
 _MEDIA_TAGS = {"img", "video", "source"}
@@ -100,9 +114,41 @@ class _ActiveContentStripper(HTMLParser):
         self.parts: list[str] = []
         self.dropped_tag: str | None = None
         self.depth = 0
+        self.head_in_title = False
+        self.head_inner_tag: str | None = None
+        self.head_inner_depth = 0
+
+    def _close_head(self) -> None:
+        self.dropped_tag = None
+        self.depth = 0
+        self.head_in_title = False
+        self.head_inner_tag = None
+        self.head_inner_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.dropped_tag:
+        if self.dropped_tag == "head":
+            if self.head_in_title:
+                return
+            if self.head_inner_tag is not None:
+                if tag == self.head_inner_tag:
+                    self.head_inner_depth += 1
+                return
+            if tag == "head":
+                self.depth += 1
+                return
+            if tag == "title":
+                self.head_in_title = True
+                return
+            if tag in {"noscript", "template", "script", "style"}:
+                self.head_inner_tag = tag
+                self.head_inner_depth = 1
+                return
+            if tag in _HEAD_ALLOWED_TAGS:
+                return
+            # A browser implicitly closes an open <head> before body markup.
+            self._close_head()
+            # Fall through and handle this start tag as regular body content.
+        elif self.dropped_tag:
             if tag == self.dropped_tag:
                 self.depth += 1
             return
@@ -115,11 +161,39 @@ class _ActiveContentStripper(HTMLParser):
         self.parts.append(self.get_starttag_text() or "")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.dropped_tag or tag in _DROP_WITH_CONTENTS:
+        if self.dropped_tag == "head":
+            if (
+                self.head_in_title
+                or self.head_inner_tag is not None
+                or tag in _HEAD_ALLOWED_TAGS
+                or tag == "head"
+            ):
+                return
+            self._close_head()
+        elif self.dropped_tag:
+            return
+        if tag in _DROP_WITH_CONTENTS:
             return
         self.parts.append(self.get_starttag_text() or "")
 
     def handle_endtag(self, tag: str) -> None:
+        if self.dropped_tag == "head":
+            if self.head_in_title:
+                if tag == "title":
+                    self.head_in_title = False
+                return
+            if self.head_inner_tag is not None:
+                if tag == self.head_inner_tag:
+                    self.head_inner_depth -= 1
+                    if self.head_inner_depth <= 0:
+                        self.head_inner_tag = None
+                        self.head_inner_depth = 0
+                return
+            if tag == "head":
+                self.depth -= 1
+                if self.depth <= 0:
+                    self._close_head()
+            return
         if self.dropped_tag:
             if tag == self.dropped_tag:
                 self.depth -= 1
@@ -131,6 +205,18 @@ class _ActiveContentStripper(HTMLParser):
             self.parts.append(f"</{tag}>")
 
     def handle_data(self, data: str) -> None:
+        if self.dropped_tag == "head":
+            if (
+                self.depth == 1
+                and not self.head_in_title
+                and self.head_inner_tag is None
+                and data.strip()
+            ):
+                # Non-whitespace text cannot stay in the head; a browser closes
+                # it and places the text at the start of the body.
+                self._close_head()
+                self.parts.append(data)
+            return
         if not self.dropped_tag:
             self.parts.append(data)
 
@@ -169,6 +255,9 @@ class _ProjectHTMLParser(HTMLParser):
         self.video_depth = 0
         self._in_title = False
         self._in_heading = False
+        self._head_depth = 0
+        self._ignored_tag: str | None = None
+        self._ignored_depth = 0
 
     @staticmethod
     def _one_attribute(
@@ -197,10 +286,40 @@ class _ProjectHTMLParser(HTMLParser):
         ))
 
     def _start(self, tag: str, attrs: list[tuple[str, str | None]], *, self_closing: bool) -> None:
-        attributes = {name: value or "" for name, value in attrs}
+        # References inside subtrees that the sanitizer removes wholesale must
+        # not be validated or imported.  ``title`` is special: its text still
+        # supplies the project title, but tags nested inside it are ignored.
+        if self._ignored_tag is not None:
+            if tag == self._ignored_tag and not self_closing:
+                self._ignored_depth += 1
+            return
         if tag == "title":
-            self._in_title = True
-        elif tag == "h1" and not self.heading_parts:
+            if not self_closing:
+                self._in_title = True
+                self._ignored_tag = "title"
+                self._ignored_depth = 1
+            return
+        if tag in _IGNORED_SUBTREE_TAGS:
+            if not self_closing:
+                self._ignored_tag = tag
+                self._ignored_depth = 1
+            return
+        if tag == "head":
+            if not self_closing:
+                self._head_depth += 1
+            return
+        if self._head_depth > 0 and tag not in _HEAD_ALLOWED_TAGS:
+            # Mirror a browser: body-level markup implicitly closes the head.
+            self._head_depth = 0
+        attributes = {name: value or "" for name, value in attrs}
+        if self._head_depth > 0:
+            # Only document metadata survives an open head; media and figure
+            # markup is body content and was handled after the implicit close.
+            if tag == "meta" and not self.description:
+                if attributes.get("name", "").strip().lower() == "description":
+                    self.description = attributes.get("content", "").strip()
+            return
+        if tag == "h1" and not self.heading_parts:
             self._in_heading = True
         elif tag == "meta" and not self.description:
             if attributes.get("name", "").strip().lower() == "description":
@@ -227,9 +346,20 @@ class _ProjectHTMLParser(HTMLParser):
         self._start(tag, attrs, self_closing=True)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title":
-            self._in_title = False
-        elif tag == "h1":
+        if self._ignored_tag is not None:
+            if tag == self._ignored_tag:
+                self._ignored_depth -= 1
+                if self._ignored_depth <= 0:
+                    if self._ignored_tag == "title":
+                        self._in_title = False
+                    self._ignored_tag = None
+                    self._ignored_depth = 0
+            return
+        if tag == "head":
+            if self._head_depth > 0:
+                self._head_depth -= 1
+            return
+        if tag == "h1":
             self._in_heading = False
         elif tag == "figcaption":
             self.caption_figure = None
@@ -243,6 +373,14 @@ class _ProjectHTMLParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title_parts.append(data)
+            return
+        if self._ignored_tag is not None:
+            return
+        if self._head_depth > 0:
+            if data.strip():
+                # A browser closes an open head before non-whitespace text.
+                self._head_depth = 0
+            return
         if self._in_heading:
             self.heading_parts.append(data)
         if self.caption_figure is not None:
@@ -262,25 +400,60 @@ class _SafeHTMLRewriter(HTMLParser):
         self.parts: list[str] = []
         self.direct_urls: dict[str, str] = {}
         self.normalized_urls: dict[str, str] = {}
+        self.decoded_urls: dict[str, str] = {}
         for key, value in (url_map or {}).items():
             source = str(key)
             if not isinstance(value, str) or not _is_local_media_url(value):
                 raise ValueError("最终媒体 URL 必须是本地路径或 MEDIA URL")
             self.direct_urls[source] = value
+            # url_map keys may be literal URL references (possibly encoded or
+            # with leading "./") or already-normalized package paths (what the
+            # importer stores in ``item["src"]``).  Keep both interpretations:
+            # the strict one decodes URL/entity escapes, while the decoded one
+            # treats characters such as "#", "?", "%" and "&amp;" as literal
+            # filename characters and must not be URL-parsed or decoded again.
             try:
                 normalized = _resolve_package_reference(source)
             except (TypeError, ValueError, UnicodeError):
+                pass
+            else:
+                self.normalized_urls[normalized] = value
+            try:
+                decoded = _normalize_decoded_package_path(source)
+            except (TypeError, ValueError, UnicodeError):
                 continue
-            self.normalized_urls[normalized] = value
+            self.decoded_urls[decoded] = value
 
     def _mapped_source(self, value: str) -> str:
+        # First interpret the attribute the way a browser would: a URL
+        # reference, where %20 means a space and %2520 means a literal "%20".
+        # This must win over an exact string match against an already-decoded
+        # package key, otherwise "assets/a%20b.png" would be attributed to the
+        # separate literal file "assets/a%20b.png" instead of "assets/a b.png".
+        try:
+            strict = _resolve_package_reference(value)
+        except (TypeError, ValueError, UnicodeError):
+            strict = None
+        if strict is not None:
+            if strict in self.decoded_urls:
+                return self.decoded_urls[strict]
+            if strict in self.normalized_urls:
+                return self.normalized_urls[strict]
+        # "#"/"?" are not legal URL delimiters for package references, so a
+        # value containing them literally never reaches the path above.  Fall
+        # back to literal decoded-path matching (and exact keys for callers
+        # that pass raw attribute text).
         if value in self.direct_urls:
             return self.direct_urls[value]
         try:
-            normalized = _resolve_package_reference(value)
+            decoded = _normalize_decoded_package_path(value)
         except (TypeError, ValueError, UnicodeError):
             return value
-        return self.normalized_urls.get(normalized, value)
+        if decoded in self.decoded_urls:
+            return self.decoded_urls[decoded]
+        if decoded in self.normalized_urls:
+            return self.normalized_urls[decoded]
+        return value
 
     def _attributes(self, tag: str, attrs: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
         output: list[tuple[str, str | None]] = []
@@ -415,6 +588,41 @@ def _is_http_url(value: str) -> bool:
     return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
 
+def _normalize_package_path(decoded: str, *, raw_source: str | None = None) -> str:
+    """Normalize an already URL/entity-decoded path relative to index.html.
+
+    This never performs URL parsing, percent-decoding or entity unescaping, so
+    it is idempotent for package paths whose filenames contain literal "#",
+    "?", "%HH" or "&amp;" sequences.
+    """
+    if not isinstance(decoded, str):
+        raise ValueError("媒体 src 必须是字符串")
+    description = decoded if raw_source is None else raw_source
+    if not decoded or "\\" in decoded or _contains_controls(decoded) or decoded.startswith("/"):
+        raise ValueError(f"媒体引用无效: {description!r}")
+    parts = decoded.split("/")
+    if any(part == ".." for part in parts):
+        raise ValueError(f"媒体引用不能包含 '..': {description!r}")
+    if any(part == "" for part in parts):
+        raise ValueError(f"媒体引用包含空路径段: {description!r}")
+    normalized = posixpath.normpath(decoded)
+    if normalized in {"", ".", ".."} or normalized.startswith("../"):
+        raise ValueError(f"媒体引用无效: {description!r}")
+    return normalized
+
+
+def _normalize_decoded_package_path(value: str) -> str:
+    """Normalize an HTML-decoded string as a literal package path.
+
+    Unlike :func:`_resolve_package_reference`, this does not treat "#"/"?" as
+    URL delimiters and does not decode "%HH" or HTML entities.  Leading and
+    trailing whitespace is trimmed because browsers ignore it in ``src``.
+    """
+    if not isinstance(value, str):
+        raise ValueError("媒体 src 必须是字符串")
+    return _normalize_package_path(value.strip(), raw_source=value)
+
+
 def _resolve_package_reference(raw_source: str) -> str:
     """Return a normalized path relative to index.html, or raise ValueError."""
     if not isinstance(raw_source, str):
@@ -439,17 +647,22 @@ def _resolve_package_reference(raw_source: str) -> str:
         decoded = unquote(parsed.path, errors="strict")
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"媒体引用编码无效: {raw_source!r}") from exc
-    if not decoded or "\\" in decoded or _contains_controls(decoded) or decoded.startswith("/"):
-        raise ValueError(f"媒体引用无效: {raw_source!r}")
-    parts = decoded.split("/")
-    if any(part == ".." for part in parts):
-        raise ValueError(f"媒体引用不能包含 '..': {raw_source!r}")
-    if any(part == "" for part in parts):
-        raise ValueError(f"媒体引用包含空路径段: {raw_source!r}")
-    normalized = posixpath.normpath(decoded)
-    if normalized in {"", ".", ".."} or normalized.startswith("../"):
-        raise ValueError(f"媒体引用无效: {raw_source!r}")
-    return normalized
+    return _normalize_package_path(decoded, raw_source=raw_source)
+
+
+def _bounded_positive_int(value: str, maximum: int) -> bool:
+    """Return True for a plain ASCII positive integer no greater than *maximum*.
+
+    ``str.isdigit()`` accepts characters such as superscript "²" that ``int()``
+    rejects, and int() itself refuses very long digit strings; neither may make
+    attribute filtering raise on untrusted HTML.
+    """
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        return False
+    digits = value.lstrip("0")
+    if not digits or len(digits) > len(str(maximum)):
+        return False
+    return int(digits) <= maximum
 
 
 def _allowed_attribute(tag: str, name: str, value: str) -> bool:
@@ -468,7 +681,7 @@ def _allowed_attribute(tag: str, name: str, value: str) -> bool:
         if name in {"alt", "title"}:
             return True
         if name in {"width", "height"}:
-            return value.isdigit() and 1 <= int(value) <= 200_000
+            return _bounded_positive_int(value, 200_000)
         if name == "loading":
             return value in {"lazy", "eager"}
     if tag in {"video", "source"} and name == "src":
@@ -476,7 +689,7 @@ def _allowed_attribute(tag: str, name: str, value: str) -> bool:
     if tag == "source" and name == "type":
         return value.lower() in {"video/mp4", "video/webm"}
     if tag in {"th", "td"} and name in {"colspan", "rowspan"}:
-        return value.isdigit() and 1 <= int(value) <= 1000
+        return _bounded_positive_int(value, 1000)
     return False
 
 
@@ -608,12 +821,14 @@ def _media_item(
     caption = "".join(figure.caption_parts) if figure else ""
     section = _metadata_text(attributes.get("section", ""), collapse=True).lower()
     section = _SECTION_ALIASES.get(section, section)
-    if not section:
+    # ``data-section`` only seeds the admin ProjectMedia record; the public
+    # page always keeps the inline HTML.  Unknown values, or method/framework
+    # on a non-image, fall back to the default group instead of rejecting an
+    # otherwise publishable page (the model forbids method/framework videos).
+    if section not in _SECTION_NAMES or (
+        section in {"method", "framework"} and record.kind != "image"
+    ):
         section = "results" if record.kind == "video" else "gallery"
-    if section not in _SECTION_NAMES:
-        raise ValueError(f"未知 figure data-section: {section}")
-    if section in {"method", "framework"} and record.kind != "image":
-        raise ValueError("method/framework 分组只能使用图片")
 
     title = _metadata_text(
         attributes.get("title", "") or caption or Path(record.name).stem.replace("_", " "),
@@ -621,12 +836,11 @@ def _media_item(
     ) or "Project media"
     description = _metadata_text(attributes.get("description", ""))
     group_name = _metadata_text(attributes.get("group", ""), collapse=True)
-    if len(title) > 200:
-        raise ValueError("figure data-title/figcaption 不能超过 200 字符")
-    if len(description) > 2000:
-        raise ValueError("figure data-description 不能超过 2000 字符")
-    if len(group_name) > 120:
-        raise ValueError("figure data-group 不能超过 120 字符")
+    # These values are admin-only ProjectMedia metadata. Clip them to the
+    # corresponding model limits instead of rejecting an otherwise valid page.
+    title = title[:200] or "Project media"
+    description = description[:2000]
+    group_name = group_name[:120]
 
     item: dict[str, Any] = {
         "id": uuid.uuid4().hex,
@@ -812,6 +1026,14 @@ def parse_html_project_upload(uploaded_file: Any) -> dict[str, Any]:
         if staging_dir:
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise ValueError("无效的 ZIP 文件") from exc
+    except (
+        NotImplementedError, RuntimeError, zipfile.LargeZipFile, zlib.error, EOFError,
+    ) as exc:
+        # Unsupported compression (e.g. AES), corrupt compressed streams and
+        # missing codecs are invalid uploads, not server errors.
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise ValueError("无效或不受支持的 ZIP 文件") from exc
     except Exception:
         if staging_dir:
             shutil.rmtree(staging_dir, ignore_errors=True)

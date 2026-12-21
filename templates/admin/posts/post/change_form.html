@@ -1,9 +1,14 @@
-{% extends "admin/change_form.html" %}
+﻿{% extends "admin/change_form.html" %}
 {% load static %}
 
 {% block extrahead %}{{ block.super }}
 <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
-<script defer src="{% static 'admin/workflow.js' %}?v=20261029-workbench"></script>
+<link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261221-atomic6">
+<script defer src="{% static 'admin/workflow.js' %}?v=20261221-gallery3"></script>
+<meta name="atomic-upload-url" content="{% url 'admin_post_inline_image' %}">
+<meta name="atomic-post-id" content="{{ original.pk|default:'' }}">
+<meta name="atomic-content-mode" content="{% if original.project_content_mode == 'html' %}html{% else %}markdown{% endif %}">
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261221-atomic6"></script>
 <style>
 /* 编辑页内容区加宽（Unfold 在 change_form 下往往仍用 container 限制宽度） */
 body.app-posts.model-post.change-form #content,
@@ -172,7 +177,8 @@ body.app-posts.model-project.change-form #content {
 <script>
 (function () {
 	const previewUrl = "{% url 'admin_post_preview_markdown' %}";
-	const autoPreviewMaxChars = 50000;
+	const isHtmlMode = {% if original.project_content_mode == "html" %}true{% else %}false{% endif %};
+	const autoPreviewMaxChars = isHtmlMode ? 11 * 1024 * 1024 : 50000;
 	const ta = document.getElementById("id_content");
 	if (!ta) return;
 
@@ -197,8 +203,8 @@ body.app-posts.model-project.change-form #content {
 	const toolbar = document.createElement("div");
 	toolbar.className = "post-md-preview-toolbar";
 	toolbar.innerHTML =
-		"<strong>正文 Markdown</strong>" +
-		"<span>左侧编辑，右侧与站点相同渲染（含 LaTeX，由 KaTeX 渲染）</span>" +
+		"<strong>" + (isHtmlMode ? "正文 HTML" : "正文 Markdown") + "</strong>" +
+		"<span>" + (isHtmlMode ? "左侧编辑，右侧为安全清理后的 HTML 预览（figure/video 保留）" : "左侧编辑，右侧与站点相同渲染（含 LaTeX，由 KaTeX 渲染）") + "</span>" +
 		"<button type=\"button\" class=\"border border-base-200 dark:border-base-600 rounded-default px-2 py-1 text-xs font-medium hover:bg-base-100 dark:hover:bg-base-800\" id=\"post-md-preview-refresh\">刷新预览</button>" +
 		"<span class=\"post-md-preview-status\" id=\"post-md-preview-status\"></span>";
 
@@ -255,9 +261,18 @@ body.app-posts.model-project.change-form #content {
 		const timeoutId = setTimeout(function () { controller.abort(); }, 10000);
 		previewCol.classList.add("is-loading");
 		if (statusEl) statusEl.textContent = "渲染中…";
-		const body = new URLSearchParams();
-		body.set("content", ta.value);
-		body.set("csrfmiddlewaretoken", csrf);
+		let body;
+		if (isHtmlMode) {
+			// FormData keeps a multi-MB HTML body well below the request cap.
+			body = new FormData();
+			body.set("content", ta.value);
+			body.set("mode", "html");
+			body.set("csrfmiddlewaretoken", csrf);
+		} else {
+			body = new URLSearchParams();
+			body.set("content", ta.value);
+			body.set("csrfmiddlewaretoken", csrf);
+		}
 		try {
 			const r = await fetch(previewUrl, {
 				method: "POST",
@@ -272,7 +287,7 @@ body.app-posts.model-project.change-form #content {
 			}
 			if (currentVersion !== requestVersion) return;
 			previewCol.innerHTML = data.html || "";
-			renderMath(previewCol);
+			if (!isHtmlMode) renderMath(previewCol);
 			if (statusEl) statusEl.textContent = "已同步";
 		} catch (e) {
 			if (e.name === "AbortError") return;

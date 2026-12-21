@@ -811,3 +811,84 @@ html[lang="zh-hans"] :is(.home-series-list strong, .font-display) { font-family:
 }
 
 .site-main .font-display { font-family: var(--font-serif); }
+
+/* Image-only Markdown tables become equal-column galleries (e.g. 3×2). */
+.article-content table.image-grid-table {
+  display: table;
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: .65rem;
+  margin: 0;
+  font-size: 1rem;
+}
+.article-content table.image-grid-table th,
+.article-content table.image-grid-table td {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: center;
+  vertical-align: middle;
+}
+.article-content table.image-grid-table img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  margin: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.table-scroll.image-grid-wrap {
+  margin: 1.6em 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+@media (max-width: 639px) {
+  .article-content table.image-grid-table { border-spacing: .4rem; }
+}
+
+/* Notion-style image gallery written by the custom editor block. */
+.article-content .atomic-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .65rem;
+  align-items: start;
+  margin: 1.6em 0;
+}
+.article-content .atomic-gallery.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.article-content .atomic-gallery.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.article-content .atomic-gallery-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.article-content .atomic-gallery-item.span-2 { grid-column: span 2; }
+.article-content .atomic-gallery-item.span-3 { grid-column: span 3; }
+.article-content .atomic-gallery-item.span-4 { grid-column: span 4; }
+.article-content .atomic-gallery-item img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  margin: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.article-content .atomic-gallery-caption {
+  display: block;
+  margin-top: .35rem;
+  color: var(--color-text-muted);
+  font-size: .78rem;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}

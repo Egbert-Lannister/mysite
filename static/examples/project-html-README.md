@@ -35,14 +35,18 @@ All media references must be relative to `index.html`, and every referenced file
 
 Only referenced media are staged for import. Unreferenced media produce warnings and are excluded. Remove unused files from the archive when possible.
 
+References inside elements that are removed together with their contents (`script`, `style`, `iframe`, `object`, `template`, `noscript`, and `title`) are ignored: they neither require a file to exist nor import media. Standard HTML5 shortcuts are accepted, including omitting the closing `</head>` tag before body markup.
+
 ## Document and figure metadata
+
+The imported body is published inline. The `<figcaption>` you write is the visible caption on the public page. `data-*` attributes on figures are optional metadata for the project's media records in the admin only: they never replace, reorder, or add visible content to the inline HTML, and they are removed from the published page.
 
 - `<title>` supplies the project title. A first `<h1>` is the fallback.
 - `<meta name="description" content="...">` supplies the project summary. The meta element is parsed for metadata and is not emitted into public project HTML.
-- A figure can declare `data-section`, `data-group`, `data-title`, and `data-description`.
-- Supported media sections are `method`, `framework`, `results`, `comparison`, and `gallery`. Method/framework media must be images. The default is `gallery` for images and `results` for videos.
-- `data-group` is the experiment, dataset, or comparison group shown by the existing project-media workflow.
-- `data-title` takes precedence over the figcaption as the media title. The filename stem is the final fallback.
+- A figure can declare `data-section`, `data-group`, `data-title`, and `data-description`. They populate the matching admin `ProjectMedia` fields (`section`, `group_name`, `title`, `description`); they are not rendered into the public HTML.
+- Recognised `data-section` values are `method`, `framework`, `results`, `comparison`, and `gallery` (`experiment`/`experiments` alias `results`; `overview`/`conclusion` alias `gallery`). Media sections are admin metadata only, so unsupported values never reject the package: they fall back to `gallery` for images and `results` for videos. Likewise, `method`/`framework` on a video or other non-image falls back to `results` so the inline video stays valid.
+- `data-group` becomes the admin media record's experiment, dataset, or comparison group. It is not shown on the public page.
+- `data-title` becomes the admin media record's title, with the figcaption as the next fallback and the filename stem as the final fallback. It does not replace the inline `<figcaption>` in the published page.
 - All `data-*` attributes are removed from sanitized public HTML.
 
 The example demonstrates Overview (the opening section), Method, Experiments, and Conclusion. Tables, lists, blockquotes, preformatted code, figures, captions, images, videos, and ordinary HTTP/HTTPS links can be used without adding active content.

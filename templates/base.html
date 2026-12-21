@@ -1,4 +1,4 @@
-{% load i18n public_i18n %}
+﻿{% load i18n public_i18n %}
 {% load static %}
 <!DOCTYPE html>
 <html lang="{{ LANGUAGE_CODE }}">
@@ -41,9 +41,9 @@
 		};
 	</script>
 	<link rel="stylesheet" href="{% static 'css/chinese-font.css' %}?v=20261029">
-	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261029-language-polish-2">
+	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261221-gallery3">
 	{{ public_js_labels|json_script:"public-ui-labels" }}
-	<script defer src="{% static 'js/site.js' %}?v=20261029-language-polish-2"></script>
+	<script defer src="{% static 'js/site.js' %}?v=20261221-gallery3"></script>
 	{% block extra_head %}{% endblock %}
 </head>
 <body class="text-ink-900 dark:text-ink-100 antialiased">

@@ -127,9 +127,13 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 # Media files (for uploaded images)
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+# Draft media is stored outside MEDIA_ROOT. Leave None to derive the sibling
+# ``private_media`` directory from the active MEDIA_ROOT (keeps test overrides
+# isolated); set an absolute path to place it elsewhere.
+PRIVATE_MEDIA_ROOT = None
 
 STORAGES = {
-    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'default': {'BACKEND': 'posts.storage.DraftAwareFileSystemStorage'},
     'staticfiles': {
         'BACKEND': 'django.contrib.staticfiles.storage.ManifestStaticFilesStorage',
     },
@@ -153,9 +157,15 @@ UPLOAD_MAX_ZIP_SIZE = 50 * 1024 * 1024   # Compressed upload, 50MB
 UPLOAD_MAX_ZIP_UNCOMPRESSED_SIZE = 150 * 1024 * 1024
 UPLOAD_MAX_ZIP_ENTRIES = 200
 UPLOAD_MAX_NESTED_ARCHIVES = 8
+UPLOAD_MAX_PROJECT_MEDIA = 50  # Shared by legacy import, HTML import and manual media add.
+UPLOAD_MAX_SESSION_DRAFTS = 8  # Older upload drafts are evicted (and their staging removed).
+UPLOAD_STAGING_TTL_HOURS = 72  # Used by cleanup_upload_staging / draft touch logic.
 UPLOAD_ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 UPLOAD_ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'webm'}
 MARKDOWN_PREVIEW_MAX_CHARS = 100_000
+# HTML project bodies may be up to UPLOAD_MAX_FILE_SIZE; admin saves/previews POST
+# that content as a form field, so the default 2.5MB request cap is too small.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 32 * 1024 * 1024
 
 # =============================================================================
 # Giscus Comments Configuration

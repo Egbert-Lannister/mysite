@@ -1,0 +1,401 @@
+/* Admin integration shell for the Atomic Editor bundle.
+   Atomic Editor's own light/dark variables live on .atomic-cm-editor; these
+   variables keep the surrounding toolbar and border in step with Unfold. */
+.atomic-markdown-mount {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  min-height: 28rem;
+  margin: 0.25rem 0;
+}
+
+.atomic-markdown-shell {
+  --atomic-shell-bg: #ffffff;
+  --atomic-shell-panel: #f8fafc;
+  --atomic-shell-border: #d0d7de;
+  --atomic-shell-fg: #1f2937;
+  --atomic-shell-muted: #64748b;
+  --atomic-shell-accent: #6d28d9;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 28rem;
+  overflow: hidden;
+  border: 1px solid var(--atomic-shell-border);
+  border-radius: 0.65rem;
+  background: var(--atomic-shell-bg);
+  color: var(--atomic-shell-fg);
+}
+
+html.dark .atomic-markdown-shell {
+  --atomic-shell-bg: #1e1e1e;
+  --atomic-shell-panel: #252525;
+  --atomic-shell-border: #3d3d3d;
+  --atomic-shell-fg: #dcddde;
+  --atomic-shell-muted: #9ca3af;
+  --atomic-shell-accent: #a78bfa;
+}
+
+.atomic-markdown-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  flex: 0 0 auto;
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--atomic-shell-border);
+  background: var(--atomic-shell-panel);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.atomic-markdown-hint {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--atomic-shell-muted);
+}
+
+.atomic-markdown-hint strong {
+  color: var(--atomic-shell-fg);
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.atomic-markdown-insert {
+  min-height: 1.75rem;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--atomic-shell-border);
+  border-radius: 0.4rem;
+  background: var(--atomic-shell-bg);
+  color: var(--atomic-shell-fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.atomic-markdown-insert:hover {
+  border-color: var(--atomic-shell-accent);
+  color: var(--atomic-shell-accent);
+}
+
+.atomic-markdown-insert:focus-visible {
+  outline: 2px solid var(--atomic-shell-accent);
+  outline-offset: 2px;
+}
+
+.atomic-markdown-status {
+  color: var(--atomic-shell-muted);
+  overflow-wrap: anywhere;
+}
+
+.atomic-markdown-status.is-ok {
+  color: #15803d;
+}
+
+.atomic-markdown-status.is-error {
+  color: #dc2626;
+}
+
+.atomic-markdown-status.is-pending {
+  color: var(--atomic-shell-accent);
+}
+
+.atomic-markdown-host {
+  flex: 1 1 auto;
+  height: 27rem;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.atomic-markdown-host > .atomic-cm-editor {
+  height: 100%;
+  min-height: 0;
+}
+
+/* Keep the editor's writing surface legible on the light admin theme without
+   fighting the upstream dark defaults when Unfold is in dark mode. */
+.atomic-markdown-shell[data-theme="light"] .atomic-cm-editor {
+  --atomic-editor-bg: #ffffff;
+  --atomic-editor-fg: #1f2937;
+}
+
+.atomic-markdown-shell.is-dragover {
+  outline: 2px dashed var(--atomic-shell-accent);
+  outline-offset: -5px;
+}
+
+.atomic-markdown-shell.is-dragover::after {
+  content: "松开鼠标，上传图片";
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: color-mix(in srgb, var(--atomic-shell-bg) 82%, transparent);
+  color: var(--atomic-shell-accent);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+/* Notion-like gallery for image-only Atomic tables.
+   The content is still a portable Markdown table, but in the editor it should
+   look like a borderless image grid rather than a data table. */
+.atomic-cm-editor .cm-atomic-table.atomic-gallery {
+  padding: 0.35rem 0;
+}
+
+.atomic-cm-editor .cm-atomic-table.atomic-gallery table {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0.55rem;
+}
+
+.atomic-cm-editor .cm-atomic-table.atomic-gallery thead,
+.atomic-cm-editor .cm-atomic-table.atomic-gallery tbody {
+  border: 0;
+}
+
+.atomic-cm-editor .cm-atomic-table.atomic-gallery th,
+.atomic-cm-editor .cm-atomic-table.atomic-gallery td {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.atomic-cm-editor .cm-atomic-table.atomic-gallery .cm-atomic-table-cell-preview {
+  display: block;
+  margin: 0;
+}
+
+.atomic-cm-editor .cm-atomic-table.atomic-gallery .cm-atomic-table-cell-image {
+  display: block;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  border: 1px solid var(--atomic-editor-border, #d0d7de);
+  border-radius: 0.5rem;
+  background: var(--atomic-editor-bg-surface, #eaeef2);
+}
+
+/* Custom CM6 gallery block (not a table): borderless grid with handle-driven
+   reorder, column-span resize, inline captions, and 2/3/4 column choice. */
+.cm-atomic-gallery-block {
+  margin: 0.5rem 0;
+  padding: 0.1rem 0;
+  font-family: var(--atomic-editor-font, system-ui, sans-serif);
+}
+
+.cm-atomic-gallery-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.55rem;
+  margin-bottom: 0.45rem;
+  color: var(--atomic-editor-fg-muted, #57606a);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.cm-atomic-gallery-label {
+  color: var(--atomic-editor-fg, #24292f);
+  font-weight: 650;
+}
+
+.cm-atomic-gallery-hint {
+  flex: 1 1 auto;
+  min-width: 8rem;
+}
+
+.cm-atomic-gallery-cols {
+  min-height: 1.7rem;
+  padding: 0.1rem 0.25rem;
+  border: 1px solid var(--atomic-editor-border, #d0d7de);
+  border-radius: 0.35rem;
+  background: var(--atomic-editor-bg, #fff);
+  color: var(--atomic-editor-fg, #24292f);
+  font: inherit;
+}
+
+.cm-atomic-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--atomic-gallery-cols, 3), minmax(0, 1fr));
+  gap: 0.6rem;
+  align-items: start;
+}
+
+.cm-atomic-gallery-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 0.5rem;
+}
+
+.cm-atomic-gallery-card.span-2 { grid-column: span 2; }
+.cm-atomic-gallery-card.span-3 { grid-column: span 3; }
+.cm-atomic-gallery-card.span-4 { grid-column: span 4; }
+.cm-atomic-gallery-card.is-dragging { opacity: 0.45; }
+.cm-atomic-gallery-card.is-drop-target { outline: 2px dashed var(--atomic-editor-accent, #6d28d9); outline-offset: 2px; }
+.cm-atomic-gallery-card.is-resizing { user-select: none; }
+
+.cm-atomic-gallery-media {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--atomic-editor-border, #d0d7de);
+  border-radius: 0.5rem;
+  background: var(--atomic-editor-bg-surface, #eaeef2);
+}
+
+.cm-atomic-gallery-image {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+}
+
+.cm-atomic-gallery-drag,
+.cm-atomic-gallery-remove,
+.cm-atomic-gallery-resize {
+  position: absolute;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  color: #fff;
+  background: rgb(0 0 0 / 55%);
+  opacity: 0.65;
+  transition: opacity 0.12s ease;
+}
+
+.cm-atomic-gallery-card:hover .cm-atomic-gallery-drag,
+.cm-atomic-gallery-card:hover .cm-atomic-gallery-remove,
+.cm-atomic-gallery-card:hover .cm-atomic-gallery-resize,
+.cm-atomic-gallery-drag:focus-visible,
+.cm-atomic-gallery-remove:focus-visible,
+.cm-atomic-gallery-resize:focus-visible {
+  opacity: 1;
+}
+
+.cm-atomic-gallery-drag {
+  top: 0.35rem;
+  left: 0.35rem;
+  padding: 0.15rem 0.3rem;
+  border-radius: 0.3rem;
+  font-size: 0.8rem;
+  line-height: 1;
+  cursor: grab;
+  letter-spacing: -0.12em;
+}
+
+.cm-atomic-gallery-remove {
+  top: 0.35rem;
+  right: 0.35rem;
+  width: 1.35rem;
+  height: 1.35rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.3rem;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cm-atomic-gallery-resize {
+  right: 0.35rem;
+  bottom: 0.35rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 0.25rem;
+  cursor: nwse-resize;
+  font-size: 0.7rem;
+  touch-action: none;
+}
+
+.cm-atomic-gallery-resize::after {
+  content: "⤡";
+}
+
+.cm-atomic-gallery-caption {
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid transparent;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--atomic-editor-fg-muted, #57606a);
+  font: inherit;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.cm-atomic-gallery-caption::placeholder { color: var(--atomic-editor-fg-faint, #8c959f); }
+.cm-atomic-gallery-caption:hover { border-color: var(--atomic-editor-border, #d0d7de); }
+.cm-atomic-gallery-caption:focus {
+  outline: none;
+  border-color: var(--atomic-editor-accent, #6d28d9);
+  background: var(--atomic-editor-bg, #fff);
+  color: var(--atomic-editor-fg, #24292f);
+}
+
+/* Standard admin editor column: match the fixed-height split preview wrap. */
+.post-md-editor-col .atomic-markdown-mount {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+  height: auto;
+  margin: 0;
+}
+
+.post-md-editor-col .atomic-markdown-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.post-md-editor-col .atomic-markdown-host {
+  height: auto;
+  flex: 1 1 auto;
+}
+
+/* Structured project sections sit in a two-column grid; keep a practical
+   minimum height without forcing the preview pane to the same height. */
+.workflow-editor-grid .atomic-markdown-mount {
+  min-height: 24rem;
+}
+
+.workflow-editor-grid .atomic-markdown-shell {
+  min-height: 24rem;
+}
+
+.workflow-editor-grid .atomic-markdown-host {
+  height: 24rem;
+}
+
+@media (max-width: 1100px) {
+  .post-md-editor-col .atomic-markdown-mount {
+    min-height: 24rem;
+  }
+  .post-md-editor-col .atomic-markdown-shell {
+    min-height: 24rem;
+  }
+}

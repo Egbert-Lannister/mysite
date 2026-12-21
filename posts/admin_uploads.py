@@ -1,44 +1,81 @@
 from __future__ import annotations
 
+import mimetypes
+import os
+import re
 import shutil
 import tempfile
+import time
 import uuid
+from functools import wraps
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlsplit
 
+from django.conf import settings
 from django.contrib import admin as django_admin
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files import File
-from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.shortcuts import redirect, render
-from django.http import HttpResponse
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 from PIL import Image
 from taggit.utils import parse_tags
 
 from .forms import ArticleEditorForm, HtmlProjectEditorForm, ProjectEditorForm
 from .html_import import parse_html_project_upload, rewrite_html_asset_urls, sanitize_project_html
-from .models import Post, ProjectMedia, compute_content_hash, generate_unique_slug
+from .models import (
+    Post,
+    ProjectMedia,
+    Series,
+    UploadDraft,
+    compute_content_hash,
+    generate_series_slug,
+    generate_unique_slug,
+)
 from .services import (
     ALLOWED_IMAGE_EXTENSIONS,
     ALLOWED_VIDEO_EXTENSIONS,
     ContentProcessError,
+    _CODE_SPAN_RE as _MARKDOWN_CODE_RE,
+    _MarkdownImageResolver,
     is_safe_path,
     parse_upload_file,
     process_markdown_content,
+    rewrite_image_paths,
+    rewrite_markdown_fields,
+    rewrite_markdown_media_urls,
 )
+from .storage import media_storage
 from .utils import render_markdown_with_toc
 
 
 ARTICLE_SESSION_KEY = "upload_preview"
 PROJECT_SESSION_KEY = "project_upload_preview"
 
+_ARTICLE_ASSET_ROUTE = "admin_upload_asset"
+_PROJECT_ASSET_ROUTE = "admin_project_upload_asset"
+_STAGING_PREFIXES = ("upload_", "project_")
+_PREVIEW_MAX_CHARS = 100_000
+_RAW_HTML_HREF_RE = re.compile(
+    r'(?P<prefix>\bhref\s*=\s*)(?P<quote>["\'])(?P<dest>.*?)(?P=quote)',
+    re.IGNORECASE | re.DOTALL,
+)
+_MARKDOWN_REFERENCE_RE = re.compile(
+    r'(?m)^(?P<prefix>[ \t]{0,3}\[[^\]\n]+\]:[ \t]*)(?P<dest><[^>\n]+>|[^\s]+)'
+)
+
 
 def _require(request, permission):
     if not request.user.has_perm(permission):
+        raise PermissionDenied
+
+
+def _require_any_permission(request, *permissions):
+    if not any(request.user.has_perm(permission) for permission in permissions):
         raise PermissionDenied
 
 
@@ -60,6 +97,245 @@ def _staging_dir(data, *, create=False, project=False):
     return path
 
 
+def _temp_root() -> Path:
+    return Path(tempfile.gettempdir()).resolve()
+
+
+def _remove_staging_dir(value) -> None:
+    """Delete one managed staging directory after validating its location."""
+    if not value:
+        return
+    raw = Path(str(value))
+    if raw.is_symlink():
+        return
+    try:
+        path = raw.resolve()
+    except OSError:
+        return
+    if (
+        path.parent != _temp_root()
+        or not path.name.startswith(_STAGING_PREFIXES)
+        or not path.is_dir()
+    ):
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _touch_staging(data) -> None:
+    """Refresh a draft's staging directory mtime so TTL cleanup leaves it alone."""
+    if not isinstance(data, dict):
+        return
+    value = data.get("staging_dir", "")
+    if not value:
+        return
+    path = Path(str(value))
+    if path.is_symlink():
+        return
+    try:
+        if path.is_dir():
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def cleanup_upload_staging(*, ttl_hours=None, dry_run=False, base_dir=None, now=None):
+    """Return (and unless dry-run, remove) expired ``upload_*``/``project_*`` dirs.
+
+    TTL defaults to ``settings.UPLOAD_STAGING_TTL_HOURS`` (72h). ``base_dir`` and
+    ``now`` exist so tests and maintenance commands can isolate the sweep.
+    """
+    if ttl_hours is None:
+        ttl_hours = getattr(settings, "UPLOAD_STAGING_TTL_HOURS", 72)
+    try:
+        ttl_seconds = max(0.0, float(ttl_hours) * 3600)
+    except (TypeError, ValueError):
+        ttl_seconds = 72 * 3600
+    reference = time.time() if now is None else float(now)
+    root = Path(base_dir).resolve() if base_dir is not None else _temp_root()
+    protected: set[Path] = set()
+    for data in UploadDraft.objects.values_list("data", flat=True):
+        if not isinstance(data, dict):
+            continue
+        value = data.get("staging_dir", "")
+        if value:
+            try:
+                protected.add(Path(value).resolve())
+            except OSError:
+                continue
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    expired = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not entry.name.startswith(_STAGING_PREFIXES):
+            continue
+        try:
+            if entry.resolve() in protected:
+                continue
+        except OSError:
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if mtime <= reference - ttl_seconds:
+            expired.append(entry)
+    expired.sort(key=lambda item: item.name)
+    if dry_run:
+        return expired
+    removed = []
+    for entry in expired:
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+        removed.append(entry)
+    return removed
+
+
+def _project_media_limit() -> int:
+    try:
+        value = int(getattr(settings, "UPLOAD_MAX_PROJECT_MEDIA", 50))
+    except (TypeError, ValueError):
+        value = 50
+    return max(1, value)
+
+
+def _max_session_drafts() -> int:
+    try:
+        return max(1, int(getattr(settings, "UPLOAD_MAX_SESSION_DRAFTS", 8)))
+    except (TypeError, ValueError):
+        return 8
+
+
+_DRAFT_KINDS = {
+    ARTICLE_SESSION_KEY: UploadDraft.KIND_ARTICLE,
+    PROJECT_SESSION_KEY: UploadDraft.KIND_PROJECT,
+}
+
+
+def _draft_kind(key):
+    return _DRAFT_KINDS.get(key, UploadDraft.KIND_ARTICLE)
+
+
+def _draft_title(data, key):
+    title = str((data or {}).get("title") or "").strip()
+    if not title:
+        title = "空白项目" if key == PROJECT_SESSION_KEY else "空白文章"
+    return title[:255]
+
+
+def _persisted_tokens(request, key):
+    values = request.session.get(key + "_persisted")
+    return list(values) if isinstance(values, list) else []
+
+
+def _remember_persisted_token(request, key, token):
+    if not token:
+        return
+    values = _persisted_tokens(request, key)
+    if token not in values:
+        values.append(token)
+        request.session[key + "_persisted"] = values
+        request.session.modified = True
+
+
+def _forget_persisted_token(request, key, token):
+    values = _persisted_tokens(request, key)
+    if token in values:
+        values.remove(token)
+        if values:
+            request.session[key + "_persisted"] = values
+        else:
+            request.session.pop(key + "_persisted", None)
+        request.session.modified = True
+
+
+def _upload_draft_queryset(request, key):
+    if not request.user.is_authenticated:
+        return UploadDraft.objects.none()
+    return UploadDraft.objects.filter(owner_id=request.user.pk, kind=_draft_kind(key))
+
+
+def _data_from_upload_draft(row):
+    data = dict(row.data) if isinstance(row.data, dict) else {}
+    data["editor_token"] = row.token
+    return data
+
+
+def _ensure_upload_draft(request, key, data):
+    """Ensure a DB row exists for a session draft (legacy compatibility)."""
+    if not isinstance(data, dict) or not request.user.is_authenticated:
+        return None
+    token = str(data.get("editor_token") or "")
+    if not token:
+        return None
+    kind = _draft_kind(key)
+    existing = UploadDraft.objects.filter(token=token).first()
+    if existing is not None:
+        if existing.owner_id == request.user.pk and existing.kind == kind:
+            _remember_persisted_token(request, key, token)
+            return existing
+        return None
+    # A token that was persisted before but whose row is now gone was deleted
+    # elsewhere: never resurrect it. Only truly legacy session-only drafts are
+    # migrated lazily into the DB.
+    if token in _persisted_tokens(request, key):
+        return None
+    try:
+        row = UploadDraft.objects.create(
+            token=token,
+            owner_id=request.user.pk,
+            kind=kind,
+            title=_draft_title(data, key),
+            data=data,
+        )
+    except IntegrityError:
+        row = UploadDraft.objects.filter(
+            token=token, owner_id=request.user.pk, kind=kind,
+        ).first()
+    if row is not None:
+        _remember_persisted_token(request, key, token)
+    return row
+
+
+def _persist_upload_draft(request, key, data, *, touch=False):
+    """Update an existing owner draft row; never recreate a saved/deleted draft."""
+    if not isinstance(data, dict) or not request.user.is_authenticated:
+        return 0
+    token = str(data.get("editor_token") or "")
+    if not token:
+        return 0
+    updated = UploadDraft.objects.filter(
+        token=token, owner_id=request.user.pk, kind=_draft_kind(key),
+    ).update(
+        title=_draft_title(data, key),
+        data=data,
+        updated_at=timezone.now(),
+    )
+    if touch:
+        _touch_staging(data)
+    return updated
+
+
+def _put_draft_in_session(request, key, data, *, make_current=False):
+    token = str(data.get("editor_token") or "")
+    if not token:
+        return
+    drafts = request.session.get(key + "_drafts")
+    if not isinstance(drafts, dict):
+        drafts = {}
+    drafts.pop(token, None)
+    drafts[token] = data
+    request.session[key + "_drafts"] = drafts
+    if make_current or not request.session.get(key):
+        request.session[key] = data
+    request.session.modified = True
+
+
 def _drafts(request, key):
     drafts = request.session.setdefault(key + "_drafts", {})
     current = request.session.get(key)
@@ -69,11 +345,58 @@ def _drafts(request, key):
     return drafts
 
 
+def _draft_for_token(request, key, token):
+    if not token:
+        return None
+    drafts = request.session.get(key + "_drafts") or {}
+    if isinstance(drafts, dict):
+        data = drafts.get(token)
+        if data is not None:
+            current = request.session.get(key)
+            if isinstance(current, dict) and current.get("editor_token") == token:
+                # Keep the "current draft" pointer and drafts copy on the same
+                # object so autosave mutations are not lost by _drafts() merging
+                # a stale current copy back over the drafts entry.
+                request.session[key] = data
+                request.session.modified = True
+            if _ensure_upload_draft(request, key, data) is None:
+                return None
+            return data
+    current = request.session.get(key)
+    if isinstance(current, dict) and current.get("editor_token") == token:
+        if _ensure_upload_draft(request, key, current) is None:
+            return None
+        return current
+    row = _upload_draft_queryset(request, key).filter(token=token).first()
+    if row is None:
+        return None
+    data = _data_from_upload_draft(row)
+    _remember_persisted_token(request, key, token)
+    _put_draft_in_session(request, key, data, make_current=not request.session.get(key))
+    _touch_staging(data)
+    return data
+
+
+def draft_for_preview_token(request, token):
+    """Resolve an AJAX preview token without changing the selected draft."""
+    for key in (ARTICLE_SESSION_KEY, PROJECT_SESSION_KEY):
+        data = _draft_for_token(request, key, token)
+        if data is not None:
+            _touch_staging(data)
+            return key, data
+    return None, None
+
+
 def _new_draft(request, key, data):
     drafts = _drafts(request, key)
-    drafts[data["editor_token"]] = data
+    token = data["editor_token"]
+    drafts[token] = data
     request.session[key] = data
     request.session.modified = True
+    _ensure_upload_draft(request, key, data)
+    _persist_upload_draft(request, key, data)
+    _enforce_draft_limit(request, key, keep_tokens={token})
+    _touch_staging(data)
 
 
 def _load_draft(request, key):
@@ -81,42 +404,186 @@ def _load_draft(request, key):
     token = request.POST.get("editor_token") if request.method == "POST" else request.GET.get("draft")
     if request.method == "POST" and not token:
         return None
+    # The form and URL must identify the same draft.
+    if token and request.GET.get("draft") and request.GET["draft"] != token:
+        return None
+    data = None
     if token:
         data = drafts.get(token)
-        # The form and URL must identify the same draft.
-        if request.GET.get("draft") and request.GET["draft"] != token:
-            return None
+        if data is None:
+            row = _upload_draft_queryset(request, key).filter(token=token).first()
+            if row is not None:
+                data = _data_from_upload_draft(row)
+                _touch_staging(data)
     else:
         data = request.session.get(key)
+        if not data:
+            row = _upload_draft_queryset(request, key).order_by("-updated_at", "-id").first()
+            if row is not None:
+                data = _data_from_upload_draft(row)
+                _touch_staging(data)
     if data:
+        data_token = data.get("editor_token")
+        if not data_token and token:
+            data_token = token
+            data["editor_token"] = data_token
+        if data_token:
+            if _ensure_upload_draft(request, key, data) is None:
+                return None
+            drafts.pop(data_token, None)
+            drafts[data_token] = data
+            request.session[key + "_drafts"] = drafts
         request.session[key] = data
         request.session.modified = True
+        _touch_staging(data)
+        request._active_upload_draft = (key, data_token)
     return data
 
 
+def _draft_url(route, data):
+    return reverse(route) + "?" + urlencode({"draft": data["editor_token"]})
+
+
 def _draft_redirect(route, data):
-    return redirect(reverse(route) + "?" + urlencode({"draft": data["editor_token"]}))
+    return redirect(_draft_url(route, data))
+
+
+def _saved_redirect(request, pk, route, permissions):
+    if any(request.user.has_perm(permission) for permission in permissions):
+        return redirect(route, pk)
+    return redirect("admin:index")
 
 
 def _expired_draft():
     return HttpResponse("此编辑页面已失效，未保存任何更改。请返回上传页面继续当前草稿；旧页面中的文字可先复制保留。", status=409)
 
 
-def _cleanup_session(request, key):
-    # Only the draft selected by this request may be removed.
-    drafts = _drafts(request, key)
-    token = request.POST.get("editor_token")
-    data = drafts.pop(token, {})
-    value = data.get("staging_dir", "")
-    if value:
-        path = Path(value).resolve()
-        if path.parent == Path(tempfile.gettempdir()).resolve() and path.name.startswith(("upload_", "project_")):
-            shutil.rmtree(path, ignore_errors=True)
+def _discard_draft(request, key, token):
+    if not token:
+        return False
+    drafts = request.session.get(key + "_drafts")
+    if not isinstance(drafts, dict):
+        drafts = {}
+    current = request.session.get(key)
+    data = None
+    if token in drafts:
+        data = drafts.get(token)
+    elif isinstance(current, dict) and current.get("editor_token") == token:
+        data = current
+    row = _upload_draft_queryset(request, key).filter(token=token).first()
+    if data is None and row is not None:
+        data = _data_from_upload_draft(row)
+    if data is None and row is None:
+        return False
+    staging = ""
+    if isinstance(data, dict):
+        staging = data.get("staging_dir", "")
+    if not staging and row is not None and isinstance(row.data, dict):
+        staging = row.data.get("staging_dir", "")
+    if row is not None:
+        row.delete()
+    _remove_staging_dir(staging)
+    drafts.pop(token, None)
     if (request.session.get(key) or {}).get("editor_token") == token:
         request.session.pop(key, None)
         if drafts:
             request.session[key] = next(reversed(drafts.values()))
+    if drafts:
+        request.session[key + "_drafts"] = drafts
+    else:
+        request.session.pop(key + "_drafts", None)
+    _forget_persisted_token(request, key, token)
     request.session.modified = True
+    return True
+
+
+def _cleanup_session(request, key):
+    # Only the draft selected by this request may be removed.
+    _discard_draft(request, key, request.POST.get("editor_token", ""))
+
+
+def _draft_summaries(request, key):
+    if not request.user.is_authenticated:
+        return []
+    drafts = request.session.get(key + "_drafts")
+    current = (request.session.get(key) or {}).get("editor_token")
+    keep_tokens = set(drafts.keys()) if isinstance(drafts, dict) else set()
+    if current:
+        keep_tokens.add(current)
+    _enforce_draft_limit(request, key, keep_tokens=keep_tokens)
+    rows = list(_upload_draft_queryset(request, key).order_by("-updated_at", "-id"))
+    current = (request.session.get(key) or {}).get("editor_token")
+    route = "admin_upload_preview" if key == ARTICLE_SESSION_KEY else "admin_project_upload_preview"
+    summaries = []
+    for row in rows:
+        data = row.data if isinstance(row.data, dict) else {}
+        title = str(data.get("title") or "").strip() or row.title or _draft_title(data, key)
+        summaries.append({
+            "token": row.token,
+            "title": title[:255],
+            "url": reverse(route) + "?" + urlencode({"draft": row.token}),
+            "is_current": row.token == current,
+            "mode": data.get("mode", ""),
+            "updated_at": row.updated_at,
+        })
+    return summaries
+
+
+def _enforce_draft_limit(request, key, keep_tokens=None):
+    """Delete the oldest DB drafts beyond the per-user/per-kind limit and clean staging."""
+    if not request.user.is_authenticated:
+        return []
+    limit = _max_session_drafts()
+    rows = list(
+        _upload_draft_queryset(request, key).order_by("-updated_at", "-id")
+    )
+    if len(rows) <= limit:
+        return []
+    keep = {token for token in (keep_tokens or ()) if token}
+    kept_tokens = set()
+    for row in rows:
+        if row.token in keep and len(kept_tokens) < limit:
+            kept_tokens.add(row.token)
+    for row in rows:
+        if len(kept_tokens) >= limit:
+            break
+        kept_tokens.add(row.token)
+    evicted = [row for row in rows if row.token not in kept_tokens]
+    if not evicted:
+        return []
+
+    staging_values = []
+    drafts = request.session.get(key + "_drafts")
+    if not isinstance(drafts, dict):
+        drafts = {}
+    evicted_tokens = {row.token for row in evicted}
+    for row in evicted:
+        data = row.data if isinstance(row.data, dict) else {}
+        value = data.get("staging_dir", "")
+        if value:
+            staging_values.append(value)
+    for token in evicted_tokens:
+        session_data = drafts.pop(token, None)
+        if isinstance(session_data, dict) and session_data.get("staging_dir"):
+            staging_values.append(session_data["staging_dir"])
+    UploadDraft.objects.filter(pk__in=[row.pk for row in evicted]).delete()
+
+    if drafts:
+        request.session[key + "_drafts"] = drafts
+    else:
+        request.session.pop(key + "_drafts", None)
+    for token in evicted_tokens:
+        _forget_persisted_token(request, key, token)
+    current = request.session.get(key)
+    if isinstance(current, dict) and current.get("editor_token") in evicted_tokens:
+        request.session.pop(key, None)
+        remaining = request.session.get(key + "_drafts") or {}
+        if remaining:
+            request.session[key] = next(reversed(remaining.values()))
+    request.session.modified = True
+    for value in dict.fromkeys(staging_values):
+        _remove_staging_dir(value)
+    return sorted(evicted_tokens)
 
 
 def _asset_path(data, relative_path):
@@ -129,15 +596,326 @@ def _asset_path(data, relative_path):
     return path
 
 
-def _content_images(data):
-    images = []
-    for asset in data.get("assets", []):
-        if asset.get("kind") == "image":
-            try:
-                images.append(_asset_path(data, asset["path"]))
-            except (KeyError, ValueError):
+def _draft_media_items(data):
+    """Return deduplicated draft assets from both the import pool and media list."""
+    entries = []
+    seen: set[str] = set()
+    for collection in ("assets", "project_media"):
+        for item in data.get(collection) or []:
+            if not isinstance(item, dict):
                 continue
-    return images
+            relative = item.get("path")
+            if not relative:
+                continue
+            try:
+                absolute = _asset_path(data, relative)
+            except (KeyError, ValueError, OSError):
+                continue
+            key = str(absolute)
+            if key in seen:
+                continue
+            seen.add(key)
+            kind = item.get("kind")
+            if kind not in {"image", "video"}:
+                suffix = Path(str(item.get("filename") or relative)).suffix.lower().lstrip(".")
+                kind = "video" if suffix in ALLOWED_VIDEO_EXTENSIONS else "image"
+            entries.append({"path": relative, "absolute": absolute, "kind": kind})
+    return entries
+
+
+def _content_images(data):
+    return [entry["absolute"] for entry in _draft_media_items(data) if entry["kind"] == "image"]
+
+
+def _asset_preview_url(key, token, relative_path):
+    route = _ARTICLE_ASSET_ROUTE if key == ARTICLE_SESSION_KEY else _PROJECT_ASSET_ROUTE
+    return reverse(route, kwargs={"token": token, "asset_path": relative_path})
+
+
+def _preview_media_context(data, key):
+    """Return preview-only URLs for every image/video still present in a draft."""
+    token = str(data.get("editor_token") or "")
+    staging = _staging_dir(data)
+    entries = _draft_media_items(data) if token else []
+    url_by_abs = {}
+    if staging and token:
+        for entry in entries:
+            url_by_abs[str(entry["absolute"])] = _asset_preview_url(key, token, entry["path"])
+    images = [entry["absolute"] for entry in entries if entry["kind"] == "image"]
+    videos = [entry["absolute"] for entry in entries if entry["kind"] == "video"]
+    return staging, images, videos, url_by_abs
+
+
+def _atomic_editor_config(data, key, sources):
+    """Initial display sources + reverse URL map for the in-browser editor.
+
+    The browser loads draft-relative images from the protected preview asset
+    endpoint while the hidden textarea (and autosave payload) must keep the
+    original relative Markdown paths. ``sources`` maps field names to raw
+    Markdown; ``urlToPath`` lets the frontend reverse preview URLs on input.
+    Fields whose display differs from their raw source are included.
+    """
+    _staging, _images, _videos, url_by_abs = _preview_media_context(data, key)
+    url_to_path = {}
+    for collection in ("assets", "project_media"):
+        for item in data.get(collection) or []:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "")
+            if not path:
+                continue
+            try:
+                absolute = _asset_path(data, path)
+            except (KeyError, ValueError, OSError):
+                continue
+            url = url_by_abs.get(str(absolute))
+            if url:
+                url_to_path[url] = path
+    display_sources = {}
+    for name, text in (sources or {}).items():
+        raw = str(text or "")
+        display = _preview_markdown_content(raw, data, key)
+        if display != raw:
+            display_sources[name] = display
+    return {"sources": display_sources, "urlToPath": url_to_path}
+
+
+def _html_preview_url_map(data, key=PROJECT_SESSION_KEY):
+    token = str(data.get("editor_token") or "")
+    if not token:
+        return {}
+    urls_by_path = {}
+    for entry in _draft_media_items(data):
+        urls_by_path[entry["path"]] = _asset_preview_url(key, token, entry["path"])
+    mapping = {}
+    for collection in ("assets", "project_media"):
+        for item in data.get(collection) or []:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            url = urls_by_path.get(path)
+            if not url:
+                continue
+            mapping[path] = url
+            src = item.get("src")
+            if src:
+                mapping[src] = url
+    return mapping
+
+
+def _looks_like_local_video_reference(raw_path):
+    value = unquote(str(raw_path or "")).strip()
+    if value.startswith("<") and value.endswith(">"):
+        value = value[1:-1].strip()
+    if not value or value.startswith("/") or "\\" in value:
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme or parsed.netloc:
+        return False
+    return Path(parsed.path).suffix.lower().lstrip(".") in ALLOWED_VIDEO_EXTENSIONS
+
+
+def _parse_markdown_link_destination(text, start):
+    """Parse the destination in ``](...)``; return ``(start, end, raw)`` or None."""
+    length = len(text)
+    index = start
+    while index < length and text[index] in " \t\n":
+        index += 1
+    if index >= length:
+        return None
+    if text[index] == "<":
+        cursor = index + 1
+        while cursor < length:
+            char = text[cursor]
+            if char == "\\":
+                cursor += 2
+                continue
+            if char == ">":
+                break
+            if char == "\n":
+                return None
+            cursor += 1
+        if cursor >= length or text[cursor] != ">":
+            return None
+        dest_start, dest_end = index + 1, cursor
+        after = cursor + 1
+    else:
+        cursor = index
+        depth = 0
+        while cursor < length:
+            char = text[cursor]
+            if char == "\\":
+                cursor += 2
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif char in " \t\n" and depth == 0:
+                break
+            cursor += 1
+        if cursor <= index:
+            return None
+        dest_start, dest_end = index, cursor
+        after = cursor
+    tail = after
+    while tail < length and text[tail] in " \t\n":
+        tail += 1
+    if tail < length and text[tail] in "\"'(":
+        opener = text[tail]
+        closer = {"\"": "\"", "'": "'", "(": ")"}[opener]
+        tail += 1
+        while tail < length:
+            char = text[tail]
+            if char == "\\":
+                tail += 2
+                continue
+            if char == closer:
+                tail += 1
+                break
+            tail += 1
+        while tail < length and text[tail] in " \t\n":
+            tail += 1
+    if tail >= length or text[tail] != ")":
+        return None
+    return dest_start, dest_end, text[dest_start:dest_end]
+
+
+def _rewrite_links_segment(segment, resolver, url_by_abs, missing):
+    replacements = []
+
+    def collect(start, end, raw):
+        entry = resolver.resolve(raw)
+        url = url_by_abs.get(str(entry.path)) if entry is not None else None
+        if url is not None:
+            replacements.append((start, end, url))
+        elif missing is not None and _looks_like_local_video_reference(raw):
+            missing.append(raw.strip())
+
+    search = 0
+    while True:
+        index = segment.find("](", search)
+        if index < 0:
+            break
+        parsed = _parse_markdown_link_destination(segment, index + 2)
+        if parsed is None:
+            search = index + 2
+            continue
+        dest_start, dest_end, raw = parsed
+        collect(dest_start, dest_end, raw)
+        search = dest_end + 1
+
+    for match in _RAW_HTML_HREF_RE.finditer(segment):
+        collect(match.start("dest"), match.end("dest"), match.group("dest"))
+
+    for match in _MARKDOWN_REFERENCE_RE.finditer(segment):
+        raw = match.group("dest")
+        start, end = match.span("dest")
+        if raw.startswith("<") and raw.endswith(">"):
+            raw = raw[1:-1]
+            start += 1
+            end -= 1
+        collect(start, end, raw)
+
+    if not replacements:
+        return segment
+    replacements.sort(key=lambda item: item[0])
+    parts = []
+    cursor = 0
+    for start, end, url in replacements:
+        if start < cursor:
+            continue
+        parts.append(segment[cursor:start])
+        parts.append(url)
+        cursor = end
+    parts.append(segment[cursor:])
+    return "".join(parts)
+
+
+def _rewrite_asset_links(content, resolver, url_by_abs, missing=None):
+    """Rewrite Markdown link/HTML href destinations found by an asset resolver."""
+    if not content or not url_by_abs:
+        return content
+    parts = _MARKDOWN_CODE_RE.split(content)
+    return "".join(
+        part if index % 2 else _rewrite_links_segment(part, resolver, url_by_abs, missing)
+        for index, part in enumerate(parts)
+    )
+
+
+def _preview_markdown_content(content, data, key):
+    """Map draft-local image refs and video links to session-protected asset URLs."""
+    text = content or ""
+    if not text or not data:
+        return text
+    staging, images, videos, url_by_abs = _preview_media_context(data, key)
+    if not staging or not url_by_abs:
+        return text
+    md_path = str(data.get("md_rel_path") or "")
+    if images:
+        text, _ = rewrite_markdown_media_urls(
+            text, staging, images,
+            lambda path: url_by_abs[str(path)],
+            md_path=md_path,
+        )
+    if videos:
+        resolver = _MarkdownImageResolver(staging, videos, md_path)
+        text = _rewrite_asset_links(text, resolver, url_by_abs)
+    return text
+
+
+def rewrite_preview_markdown(content, key, data):
+    """Public wrapper used by the AJAX Markdown preview endpoint."""
+    return _preview_markdown_content(content, data, key)
+
+
+def _draft_asset_allowed_paths(data):
+    allowed = set()
+    for collection in ("assets", "project_media"):
+        for item in data.get(collection) or []:
+            if isinstance(item, dict) and item.get("path"):
+                allowed.add(item["path"])
+    return allowed
+
+
+def _serve_draft_asset(request, key, token, asset_path):
+    data = _draft_for_token(request, key, token)
+    if data is None:
+        raise Http404
+    allowed = _draft_asset_allowed_paths(data)
+    candidates = {asset_path, unquote(asset_path)}
+    relative = next((path for path in allowed if path in candidates), None)
+    if relative is None:
+        raise Http404
+    try:
+        file_path = _asset_path(data, relative)
+    except (KeyError, ValueError, OSError) as exc:
+        raise Http404 from exc
+    _touch_staging(data)
+    content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    response = FileResponse(file_path.open("rb"), content_type=content_type)
+    response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def admin_upload_asset(request, token, asset_path):
+    _require(request, "posts.add_post")
+    if request.method not in {"GET", "HEAD"}:
+        return HttpResponseNotAllowed(["GET", "HEAD"])
+    return _serve_draft_asset(request, ARTICLE_SESSION_KEY, token, asset_path)
+
+
+def admin_project_upload_asset(request, token, asset_path):
+    _require(request, "posts.add_project")
+    if request.method not in {"GET", "HEAD"}:
+        return HttpResponseNotAllowed(["GET", "HEAD"])
+    return _serve_draft_asset(request, PROJECT_SESSION_KEY, token, asset_path)
 
 
 def _write_upload(data, upload, folder):
@@ -154,6 +932,108 @@ def _write_upload(data, upload, folder):
         target.unlink(missing_ok=True)
         raise
     return target.relative_to(staging).as_posix(), filename
+
+
+def _inline_image_alt(original_name):
+    """A short safe alt text for an image inserted by the inline uploader."""
+    stem = Path(str(original_name or "")).stem
+    stem = re.sub(r"[\[\]\\|\r\n]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return (stem or "图片")[:120]
+
+
+def _safe_inline_image_name(original_name):
+    """Collision-free enough display filename; the uuid folder is the real key."""
+    path = Path(str(original_name or ""))
+    extension = path.suffix.lower().lstrip(".")
+    stem = slugify(path.stem)[:60].strip("-") or "image"
+    return f"{stem}.{extension}" if extension else stem
+
+
+def _validate_inline_image_upload(upload):
+    """Validate a drag/paste image before it is written into a draft or media."""
+    if upload is None:
+        raise ValueError("请选择要上传的图片。")
+    extension = Path(str(upload.name or "")).suffix.lower().lstrip(".")
+    if extension not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError(f"不支持的图片格式: .{extension or '未知'}")
+    max_size = int(getattr(settings, "UPLOAD_MAX_FILE_SIZE", 10 * 1024 * 1024))
+    if getattr(upload, "size", 0) and upload.size > max_size:
+        raise ValueError(f"图片文件过大，最大允许 {max(1, max_size // (1024 * 1024))} MB")
+    expected_formats = {
+        "png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "gif": "GIF", "webp": "WEBP",
+    }
+    try:
+        upload.seek(0)
+        with Image.open(upload) as image:
+            actual = (image.format or "").upper()
+            expected = expected_formats.get(extension)
+            if expected and actual != expected:
+                raise ValueError("图片扩展名与文件内容不一致。")
+            image.verify()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("不是有效的图片文件。") from exc
+    finally:
+        try:
+            upload.seek(0)
+        except Exception:
+            pass
+    return extension
+
+
+def _inline_image_json(relative, original_name):
+    return {
+        "ok": True,
+        "path": relative,
+        "markdown": f"![{_inline_image_alt(original_name)}]({relative})",
+        "filename": Path(str(original_name or "")).name,
+    }
+
+
+def _draft_inline_image_upload(request, key):
+    """Store an uploaded image in a draft's staging assets and persist the draft."""
+    if request.method != "POST":
+        return JsonResponse({"ok": False, "error": "仅支持 POST 上传图片"}, status=405)
+    token = str(request.POST.get("editor_token") or "").strip()
+    data = _draft_for_token(request, key, token) if token else None
+    if data is None:
+        return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
+    if key == PROJECT_SESSION_KEY and data.get("mode") == "project_html":
+        return JsonResponse(
+            {"ok": False, "error": "HTML 项目不支持插入 Markdown 图片"}, status=400,
+        )
+    upload = request.FILES.get("image")
+    try:
+        _validate_inline_image_upload(upload)
+        original_name = Path(str(upload.name or "")).name
+        upload.name = _safe_inline_image_name(original_name)
+        relative, filename = _write_upload(data, upload, "inline")
+        data.setdefault("assets", []).append({
+            "path": relative, "filename": filename, "kind": "image",
+        })
+        request.session.modified = True
+        if not _persist_upload_draft(request, key, data, touch=True):
+            try:
+                _asset_path(data, relative).unlink(missing_ok=True)
+            except (KeyError, ValueError, OSError):
+                pass
+            return JsonResponse(
+                {"ok": False, "error": "草稿已失效，请重新打开编辑页"}, status=409,
+            )
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+    except OSError as exc:
+        return JsonResponse({"ok": False, "error": f"图片保存失败: {exc}"}, status=500)
+    payload = _inline_image_json(relative, original_name)
+    preview_url = _asset_preview_url(key, str(data.get("editor_token") or ""), relative)
+    preview_alt = _inline_image_alt(original_name)
+    payload.update({
+        "preview_url": preview_url,
+        "preview_markdown": f"![{preview_alt}]({preview_url})",
+    })
+    return JsonResponse(payload)
 
 
 def _media_item(relative_path, filename, kind, *, section=None, group="", include=True, order=0):
@@ -183,6 +1063,14 @@ def _package_media(data):
     return items
 
 
+def _check_imported_project_media(parsed):
+    limit = _project_media_limit()
+    count = max(len(parsed.get("assets") or []), len(parsed.get("project_media") or []))
+    if count > limit:
+        _remove_staging_dir(parsed.get("staging_dir", ""))
+        raise ValueError(f"媒体文件过多，最多允许 {limit} 个")
+
+
 def _base_context(request, title):
     context = django_admin.site.each_context(request)
     context.update({"title": title, "content_title": title})
@@ -193,6 +1081,16 @@ def _sync_fields(data, fields, request):
     for field in fields:
         data[field] = request.POST.get(field, "").strip()
     data["project_featured"] = "project_featured" in request.POST
+    request.session.modified = True
+
+
+def _sync_project_series(data, request):
+    if "meta_series" in request.POST:
+        data["meta_series"] = request.POST.get("meta_series", "").strip()
+    if "meta_series_order" in request.POST:
+        data["meta_series_order"] = request.POST.get("meta_series_order", "").strip()
+    data.setdefault("meta_series", "")
+    data.setdefault("meta_series_order", "")
     request.session.modified = True
 
 
@@ -236,6 +1134,138 @@ def _validate_media(data):
     return valid
 
 
+_AUTOSAVE_ARTICLE_FIELDS = (
+    "title", "slug", "description", "category", "tags", "date", "content", "series_order",
+)
+_AUTOSAVE_HTML_FIELDS = (
+    "title", "slug", "description", "tags", "date", "project_status",
+    "project_tech_stack", "github_url", "demo_url", "paper_url",
+)
+_AUTOSAVE_STRUCTURED_FIELDS = (
+    "title", "slug", "description", "tags", "date", "content", "project_method",
+    "project_experiments", "project_conclusion", "project_status",
+    "project_tech_stack", "github_url", "demo_url", "paper_url",
+)
+
+
+def _autosave_full_form(request, fields):
+    return request.POST.get("_autosave_full") == "1" or all(
+        field in request.POST for field in fields
+    )
+
+
+def _autosave_sync_fields(data, fields, request, *, full):
+    if full:
+        _sync_fields(data, fields, request)
+        return
+    for field in fields:
+        if field in request.POST:
+            data[field] = request.POST.get(field, "").strip()
+    if "project_featured" in request.POST or "project_featured_present" in request.POST:
+        data["project_featured"] = "project_featured" in request.POST
+    request.session.modified = True
+
+
+def _autosave_sync_media(data, request, *, full):
+    if full:
+        _sync_media(data, request)
+        return
+    for item in data.get("project_media", []):
+        prefix = f"media_{item['id']}_"
+        for field in ("title", "description", "group_name", "section", "order"):
+            if prefix + field in request.POST:
+                item[field] = request.POST[prefix + field].strip()
+        if prefix + "include" in request.POST:
+            item["include"] = True
+        item["errors"] = []
+    request.session.modified = True
+
+
+def _autosave_json(data, key):
+    now = timezone.now()
+    return JsonResponse({
+        "ok": True,
+        "saved_at": timezone.localtime(now).strftime("%H:%M:%S"),
+        "updated_at": now.isoformat(),
+        "title": _draft_title(data, key),
+        "editor_token": data.get("editor_token", ""),
+    })
+
+
+def _find_project_series(name):
+    name = str(name or "").strip()
+    if not name:
+        return None
+    existing = Series.objects.filter(title=name).order_by("pk").first()
+    if existing is not None:
+        return existing
+    base = slugify(name)
+    if base:
+        base = base[:50].rstrip("-")
+        if base:
+            existing = Series.objects.filter(slug=base).first()
+            if existing is not None:
+                return existing
+    return None
+
+
+def _resolve_project_series(name):
+    existing = _find_project_series(name)
+    if existing is not None:
+        return existing, False
+    base = slugify(name)
+    candidate = base[:50].rstrip("-") if base else ""
+    if not candidate:
+        candidate = generate_series_slug(name)
+    return Series.objects.get_or_create(
+        slug=candidate,
+        defaults={
+            "title": str(name).strip(),
+            "description": f"自动创建的系列：{str(name).strip()}",
+        },
+    )
+
+
+def _clean_project_series_fields(data):
+    name = str(data.get("meta_series") or "").strip()
+    raw_order = str(data.get("meta_series_order") or "").strip()
+    if raw_order and not name:
+        return "", None, "设置系列内排序前，请先填写系列名称。"
+    if not name:
+        return "", None, None
+    if not raw_order:
+        return name, None, None
+    try:
+        order = int(raw_order)
+        if order < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return "", None, "系列内排序必须是大于 0 的整数。"
+    return name, order, None
+
+
+def _describe_project_series(data):
+    name = str(data.get("meta_series") or "").strip()
+    if not name:
+        return None
+    order_raw = str(data.get("meta_series_order") or "").strip()
+    existing = _find_project_series(name)
+    order_taken = False
+    if existing is not None and order_raw:
+        try:
+            order_value = int(order_raw)
+        except (TypeError, ValueError):
+            order_value = 0
+        if order_value > 0:
+            order_taken = Post.objects.filter(series=existing, series_order=order_value).exists()
+    return {
+        "name": name,
+        "order": order_raw,
+        "existing": existing,
+        "order_taken": order_taken,
+    }
+
+
 def _stage_cover(data, upload):
     relative, filename = _write_upload(data, upload, "project_cover")
     previous = data.get("project_cover")
@@ -250,8 +1280,9 @@ def _stage_cover(data, upload):
 
 
 def _stage_new_media(data, uploads, section, group):
-    if len(data.get("project_media", [])) + len(uploads) > 50:
-        raise ValueError("每个项目最多暂存 50 个媒体文件")
+    limit = _project_media_limit()
+    if len(data.get("project_media", [])) + len(uploads) > limit:
+        raise ValueError(f"每个项目最多暂存 {limit} 个媒体文件")
     new_items = []
     try:
         for upload in uploads:
@@ -298,20 +1329,41 @@ def _render_project_editor(request, data, form, *, status=200):
         "status_choices": Post.PROJECT_STATUS_CHOICES,
     })
     if data.get("mode") == "project_html":
-        context["html_preview"] = sanitize_project_html(data.get("content", ""))
+        context["html_preview"] = rewrite_html_asset_urls(
+            data.get("content", ""), _html_preview_url_map(data),
+        )
         return render(request, "admin/project_html_preview.html", context, status=status)
+
+    context["series_plan"] = _describe_project_series(data)
 
     def field_text(name):
         return ((form[name].value() or "") if form.is_bound else data.get(name, ""))[:100_000]
 
     for field, key in (("content", "preview_html"), ("project_method", "method_preview_html"), ("project_experiments", "experiments_preview_html"), ("project_conclusion", "conclusion_preview_html")):
-        context[key] = render_markdown_with_toc(field_text(field))[0]
+        context[key] = render_markdown_with_toc(
+            _preview_markdown_content(field_text(field), data, PROJECT_SESSION_KEY)
+        )[0]
+    editor_sources = {
+        field: ((form[field].value() or "") if form.is_bound else data.get(field, ""))
+        for field in (
+            "content", "project_method", "project_experiments", "project_conclusion",
+        )
+    }
+    context["atomic_editor_config"] = _atomic_editor_config(
+        data, PROJECT_SESSION_KEY, editor_sources,
+    )
     return render(request, "admin/project_upload_preview.html", context, status=status)
 
 
 def admin_upload(request):
     _require(request, "posts.add_post")
     error = None
+    if request.method == "POST" and request.POST.get("action") == "delete_draft":
+        if _discard_draft(request, ARTICLE_SESSION_KEY, request.POST.get("editor_token", "")):
+            messages.success(request, "已删除该草稿及其暂存文件。")
+        else:
+            messages.info(request, "该草稿已不存在。")
+        return redirect("admin_upload")
     if request.method == "POST":
         uploaded = request.FILES.get("upload_file")
         if not uploaded:
@@ -320,12 +1372,24 @@ def admin_upload(request):
             try:
                 parsed = parse_upload_file(uploaded)
                 parsed.update({"series": None, "series_order": "", "mode": "upload", "editor_token": uuid.uuid4().hex})
+                series_name = str(parsed.get("meta_series") or "").strip()
+                if series_name:
+                    # Article front matter uses a series name instead of a DB id;
+                    # resolve it before rendering the form's ModelChoiceField.
+                    series, _created = _resolve_project_series(series_name)
+                    parsed["series"] = series.pk
+                    parsed["series_order"] = str(parsed.get("meta_series_order") or "").strip()
                 _new_draft(request, ARTICLE_SESSION_KEY, parsed)
                 return _draft_redirect("admin_upload_preview", parsed)
             except (ValueError, OSError, UnicodeError) as exc:
                 error = f"处理文件失败：{exc}"
+    session_drafts = _draft_summaries(request, ARTICLE_SESSION_KEY)
     context = _base_context(request, "上传文章")
-    context.update({"error": error, "has_draft": bool(request.session.get(ARTICLE_SESSION_KEY))})
+    context.update({
+        "error": error,
+        "has_draft": bool(session_drafts),
+        "session_drafts": session_drafts,
+    })
     return render(request, "admin/upload.html", context, status=400 if error else 200)
 
 
@@ -342,6 +1406,28 @@ def admin_upload_blank(request):
     return _draft_redirect("admin_upload_preview", data)
 
 
+def _persist_loaded_draft(view_func):
+    """Persist the draft selected by a preview request before returning its response."""
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        request._active_upload_draft = None
+        response = view_func(request, *args, **kwargs)
+        marker = getattr(request, "_active_upload_draft", None)
+        if marker:
+            key, token = marker
+            drafts = request.session.get(key + "_drafts") or {}
+            data = drafts.get(token) if isinstance(drafts, dict) else None
+            if data is None:
+                current = request.session.get(key)
+                if isinstance(current, dict) and current.get("editor_token") == token:
+                    data = current
+            if data is not None:
+                _persist_upload_draft(request, key, data)
+        return response
+    return _wrapped
+
+
+@_persist_loaded_draft
 def admin_upload_preview(request):
     _require(request, "posts.add_post")
     data = _load_draft(request, ARTICLE_SESSION_KEY)
@@ -367,10 +1453,13 @@ def admin_upload_preview(request):
                 staging = _staging_dir(data)
                 post, created, warnings = process_markdown_content(
                     form.cleaned_data["content"], _content_images(data), staging,
-                    md_filename=data.get("md_filename", ""), overrides=overrides,
+                    md_filename=data.get("md_filename", ""),
+                    md_path=data.get("md_rel_path", ""),
+                    overrides=overrides,
+                    private=(action != "publish"),
                 )
             except ContentProcessError as exc:
-                form.add_error(exc.field, str(exc))
+                form.add_error(exc.field if exc.field in form.fields else None, str(exc))
             except (ValidationError, ValueError, OSError) as exc:
                 form.add_error(None, f"保存失败，已保留填写内容与素材：{exc}")
             else:
@@ -378,7 +1467,10 @@ def admin_upload_preview(request):
                     messages.warning(request, warning)
                 messages.success(request, f"已{'发布' if post.published else '保存草稿'}：{post.title}")
                 _cleanup_session(request, ARTICLE_SESSION_KEY)
-                return redirect("admin:posts_post_change", post.pk)
+                return _saved_redirect(
+                    request, post.pk, "admin:posts_post_change",
+                    ("posts.view_post", "posts.change_post"),
+                )
     else:
         initial = dict(data)
         if initial.get("date") is None:
@@ -386,11 +1478,16 @@ def admin_upload_preview(request):
         form = ArticleEditorForm(initial=initial)
 
     content = form["content"].value() or ""
-    preview_html, _ = render_markdown_with_toc(content[:100_000])
+    preview_html, _ = render_markdown_with_toc(
+        _preview_markdown_content(content[:100_000], data, ARTICLE_SESSION_KEY)
+    )
     context = _base_context(request, "预览与编辑")
     context.update({
         "data": data, "form": form, "preview_html": preview_html,
         "is_blank_mode": data.get("mode") == "blank",
+        "atomic_editor_config": _atomic_editor_config(
+            data, ARTICLE_SESSION_KEY, {"content": content},
+        ),
     })
     return render(request, "admin/upload_preview.html", context, status=400 if form.errors else 200)
 
@@ -398,6 +1495,12 @@ def admin_upload_preview(request):
 def admin_project_upload(request):
     _require(request, "posts.add_project")
     error = None
+    if request.method == "POST" and request.POST.get("action") == "delete_draft":
+        if _discard_draft(request, PROJECT_SESSION_KEY, request.POST.get("editor_token", "")):
+            messages.success(request, "已删除该草稿及其暂存文件。")
+        else:
+            messages.info(request, "该草稿已不存在。")
+        return redirect("admin_project_upload")
     if request.method == "POST":
         uploaded = request.FILES.get("upload_file")
         import_mode = request.POST.get("import_mode", "markdown")
@@ -407,9 +1510,11 @@ def admin_project_upload(request):
             try:
                 if import_mode == "html":
                     parsed = parse_html_project_upload(uploaded)
+                    _check_imported_project_media(parsed)
                     parsed.update({"category": "projects", "project_status": "active", "project_tech_stack": "", "github_url": "", "demo_url": "", "paper_url": "", "project_featured": False, "project_cover": None, "editor_token": uuid.uuid4().hex})
                 elif import_mode == "markdown":
                     parsed = parse_upload_file(uploaded, allow_videos=True)
+                    _check_imported_project_media(parsed)
                     parsed.update({"category": "projects", "mode": "project_upload", "project_media": _package_media(parsed), "project_cover": None, "editor_token": uuid.uuid4().hex})
                 else:
                     raise ValueError("未知的项目导入方式。")
@@ -417,8 +1522,13 @@ def admin_project_upload(request):
                 return _draft_redirect("admin_project_upload_preview", parsed)
             except (ValueError, OSError, UnicodeError) as exc:
                 error = f"处理项目文件失败：{exc}"
+    session_drafts = _draft_summaries(request, PROJECT_SESSION_KEY)
     context = _base_context(request, "上传项目")
-    context.update({"error": error, "has_draft": bool(request.session.get(PROJECT_SESSION_KEY))})
+    context.update({
+        "error": error,
+        "has_draft": bool(session_drafts),
+        "session_drafts": session_drafts,
+    })
     return render(request, "admin/project_upload.html", context, status=400 if error else 200)
 
 
@@ -431,6 +1541,7 @@ def admin_project_upload_blank(request):
         "warnings": [], "mode": "project_blank", "project_status": "active",
         "project_tech_stack": "", "github_url": "", "demo_url": "", "paper_url": "",
         "project_featured": False, "project_media": [], "project_cover": None,
+        "meta_series": "", "meta_series_order": "", "md_rel_path": "",
         "editor_token": uuid.uuid4().hex,
     }
     _new_draft(request, PROJECT_SESSION_KEY, data)
@@ -480,9 +1591,12 @@ def _admin_html_project_preview(request, data):
             else:
                 messages.success(request, f"已{'发布' if post.published else '保存项目草稿'}：{post.title}。HTML 已在公开前清理。")
                 _cleanup_session(request, PROJECT_SESSION_KEY)
-                return redirect("admin:posts_project_change", post.pk)
+                return _saved_redirect(
+                    request, post.pk, "admin:posts_project_change",
+                    ("posts.view_project", "posts.change_project"),
+                )
             for name in storage_names:
-                default_storage.delete(name)
+                media_storage.delete(name)
     else:
         initial = dict(data)
         if not initial.get("date"):
@@ -491,6 +1605,7 @@ def _admin_html_project_preview(request, data):
     return _render_project_editor(request, data, form, status=400 if form.errors else 200)
 
 
+@_persist_loaded_draft
 def admin_project_upload_preview(request):
     _require(request, "posts.add_project")
     data = _load_draft(request, PROJECT_SESSION_KEY)
@@ -512,6 +1627,7 @@ def admin_project_upload_preview(request):
         form = ProjectEditorForm(request.POST, request.FILES)
         _sync_fields(data, fields, request)
         _sync_media(data, request)
+        _sync_project_series(data, request)
         action = request.POST.get("action", "draft")
         form_valid = form.is_valid()
 
@@ -563,32 +1679,116 @@ def admin_project_upload_preview(request):
                 return _draft_redirect("admin_project_upload_preview", data)
 
         if action in {"draft", "publish"} and form_valid and not form.errors:
-            if not _validate_media(data):
+            series_name, series_order, series_error = _clean_project_series_fields(data)
+            if series_error:
+                form.add_error(None, series_error)
+            elif not _validate_media(data):
                 form.add_error(None, "请修正素材列表中的错误后再保存。")
             else:
                 copied_files = []
                 storage_names = []
                 try:
                     staging = _staging_dir(data)
+                    images = _content_images(data)
+                    md_path = data.get("md_rel_path", "")
+                    dirty_fields = []
                     with transaction.atomic():
+                        project_series = None
+                        series_warning = None
+                        if series_name:
+                            project_series, series_created = _resolve_project_series(series_name)
+                            if series_created:
+                                series_warning = f"已自动创建系列「{series_name}」"
+                            if series_order is not None and Post.objects.filter(
+                                series=project_series, series_order=series_order
+                            ).exists():
+                                raise ContentProcessError("该系列内排序已被使用", "series_order")
                         overrides = dict(form.cleaned_data)
-                        overrides.update({"category": "projects", "project_content_mode": "structured", "published": action == "publish", "series": None, "series_order": None})
+                        overrides.update({
+                            "category": "projects",
+                            "project_content_mode": "structured",
+                            "published": action == "publish",
+                            "series": project_series,
+                            "series_order": series_order,
+                        })
                         post, created, warnings = process_markdown_content(
-                            form.cleaned_data["content"], _content_images(data), staging,
-                            md_filename=data.get("md_filename", ""), overrides=overrides,
+                            form.cleaned_data["content"], images, staging,
+                            md_filename=data.get("md_filename", ""),
+                            md_path=md_path,
+                            overrides=overrides,
                             copied_files=copied_files,
+                            private=(action != "publish"),
                         )
+                        # The other Markdown sections share one resolver/copy cache.
+                        section_fields = {
+                            "project_method": post.project_method or "",
+                            "project_experiments": post.project_experiments or "",
+                            "project_conclusion": post.project_conclusion or "",
+                        }
+                        if any(section_fields.values()):
+                            rewritten_sections, missing_images = rewrite_markdown_fields(
+                                section_fields, post.slug, staging, images,
+                                copied_files, md_path=md_path,
+                                private=(action != "publish"),
+                            )
+                            for field_name, value in rewritten_sections.items():
+                                if value != (getattr(post, field_name) or ""):
+                                    setattr(post, field_name, value)
+                                    dirty_fields.append(field_name)
+                            if missing_images:
+                                warnings.append(
+                                    "项目 Markdown 中以下图片引用未找到: " + ", ".join(missing_images)
+                                )
                         if data.get("project_cover"):
                             cover_data = data["project_cover"]
                             with _asset_path(data, cover_data["path"]).open("rb") as stream:
                                 post.project_cover.save(Path(cover_data["filename"]).name, File(stream), save=False)
                             storage_names.append(post.project_cover.name)
                             post.save(update_fields=["project_cover", "updated_at"])
+                        persisted_video_paths = []
+                        video_url_by_path = {}
                         for item in data["project_media"]:
                             if item.get("include"):
-                                _persist_media(data, item, post, storage_names)
+                                media = _persist_media(data, item, post, storage_names)
+                                if item.get("kind") == "video":
+                                    try:
+                                        absolute = _asset_path(data, item["path"])
+                                    except (KeyError, ValueError, OSError):
+                                        continue
+                                    video_url_by_path[str(absolute)] = media.file.url
+                                    if absolute not in persisted_video_paths:
+                                        persisted_video_paths.append(absolute)
+                        if persisted_video_paths:
+                            video_resolver = _MarkdownImageResolver(
+                                staging, persisted_video_paths, md_path,
+                            )
+                            video_missing = []
+                            for field_name in (
+                                "content", "project_method", "project_experiments", "project_conclusion",
+                            ):
+                                original = getattr(post, field_name) or ""
+                                updated = _rewrite_asset_links(
+                                    original, video_resolver, video_url_by_path, video_missing,
+                                )
+                                if updated != original:
+                                    setattr(post, field_name, updated)
+                                    if field_name not in dirty_fields:
+                                        dirty_fields.append(field_name)
+                            if video_missing:
+                                warnings.append(
+                                    "以下视频链接未找到对应媒体（可能未导入或未勾选展示）: "
+                                    + ", ".join(dict.fromkeys(video_missing))
+                                )
+                        if dirty_fields:
+                            update_fields = dirty_fields + ["updated_at"]
+                            if "content" in dirty_fields:
+                                post.content_hash = compute_content_hash(post.content)
+                                update_fields.append("content_hash")
+                            post.save(update_fields=update_fields)
+                        if series_warning:
+                            warnings.insert(0, series_warning)
                 except ContentProcessError as exc:
-                    form.add_error(exc.field, str(exc))
+                    form.add_error(exc.field if exc.field in form.fields else None, str(exc))
                 except (ValidationError, ValueError, OSError) as exc:
                     form.add_error(None, f"保存失败，已保留填写内容与上传素材：{exc}")
                 except Exception as exc:
@@ -598,10 +1798,13 @@ def admin_project_upload_preview(request):
                         messages.warning(request, warning)
                     messages.success(request, f"已{'发布' if post.published else '保存项目草稿'}：{post.title}。可继续编辑媒体或查看前台。")
                     _cleanup_session(request, PROJECT_SESSION_KEY)
-                    return redirect("admin:posts_project_change", post.pk)
+                    return _saved_redirect(
+                        request, post.pk, "admin:posts_project_change",
+                        ("posts.view_project", "posts.change_project"),
+                    )
                 # File storage is not transactional; only remove files written by this failed attempt.
                 for name in storage_names:
-                    default_storage.delete(name)
+                    media_storage.delete(name)
                 for path in copied_files:
                     try:
                         path.unlink(missing_ok=True)
@@ -613,3 +1816,105 @@ def admin_project_upload_preview(request):
         form = ProjectEditorForm(initial=data)
 
     return _render_project_editor(request, data, form, status=400 if form.errors else 200)
+
+
+def admin_upload_autosave(request):
+    """Persist article editor fields without validating or saving/publishing a Post."""
+    _require(request, "posts.add_post")
+    if request.method != "POST":
+        return JsonResponse({"ok": False, "error": "仅支持 POST 自动保存"}, status=405)
+    token = str(request.POST.get("editor_token") or "").strip()
+    data = _draft_for_token(request, ARTICLE_SESSION_KEY, token) if token else None
+    if data is None:
+        return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
+    fields = _AUTOSAVE_ARTICLE_FIELDS
+    full = _autosave_full_form(request, fields)
+    _autosave_sync_fields(data, fields, request, full=full)
+    if "series" in request.POST:
+        data["series"] = request.POST.get("series", "")
+    if not _persist_upload_draft(request, ARTICLE_SESSION_KEY, data, touch=True):
+        return JsonResponse({"ok": False, "error": "草稿已失效，请重新打开"}, status=409)
+    return _autosave_json(data, ARTICLE_SESSION_KEY)
+
+
+def admin_project_upload_autosave(request):
+    """Persist project editor metadata/media fields without saving/publishing a Post."""
+    _require(request, "posts.add_project")
+    if request.method != "POST":
+        return JsonResponse({"ok": False, "error": "仅支持 POST 自动保存"}, status=405)
+    token = str(request.POST.get("editor_token") or "").strip()
+    data = _draft_for_token(request, PROJECT_SESSION_KEY, token) if token else None
+    if data is None:
+        return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
+    if data.get("mode") == "project_html":
+        fields = _AUTOSAVE_HTML_FIELDS
+        full = _autosave_full_form(request, fields)
+        _autosave_sync_fields(data, fields, request, full=full)
+    else:
+        data.setdefault("project_media", [])
+        fields = _AUTOSAVE_STRUCTURED_FIELDS
+        full = _autosave_full_form(request, fields)
+        _autosave_sync_fields(data, fields, request, full=full)
+        _autosave_sync_media(data, request, full=full)
+        _sync_project_series(data, request)
+    if not _persist_upload_draft(request, PROJECT_SESSION_KEY, data, touch=True):
+        return JsonResponse({"ok": False, "error": "草稿已失效，请重新打开"}, status=409)
+    return _autosave_json(data, PROJECT_SESSION_KEY)
+
+
+def admin_upload_inline_image(request):
+    """Upload an image dragged/pasted into an article upload draft editor."""
+    _require(request, "posts.add_post")
+    return _draft_inline_image_upload(request, ARTICLE_SESSION_KEY)
+
+
+def admin_project_upload_inline_image(request):
+    """Upload an image dragged/pasted into a structured project draft editor."""
+    _require(request, "posts.add_project")
+    return _draft_inline_image_upload(request, PROJECT_SESSION_KEY)
+
+
+def admin_post_inline_image(request):
+    """Upload a dragged/pasted image while editing an existing standard-admin post.
+
+    Files for published posts go to public ``media/``; draft media stays in
+    private storage (``drafts/...``) and is migrated on publish by the existing
+    draft-media pipeline. The add view redirects to the upload workflow, so a
+    post id always exists here.
+    """
+    _require_any_permission(request, "posts.change_post", "posts.change_project")
+    if request.method != "POST":
+        return JsonResponse({"ok": False, "error": "仅支持 POST 上传图片"}, status=405)
+    raw_post_id = str(request.POST.get("post_id") or "").strip()
+    try:
+        post_id = int(raw_post_id)
+    except (TypeError, ValueError):
+        return JsonResponse({"ok": False, "error": "缺少文章 ID"}, status=400)
+    post = Post.objects.filter(pk=post_id).first()
+    if post is None:
+        return JsonResponse({"ok": False, "error": "文章不存在"}, status=404)
+    required_permission = (
+        "posts.change_project" if post.category == "projects" else "posts.change_post"
+    )
+    _require(request, required_permission)
+    upload = request.FILES.get("image")
+    try:
+        _validate_inline_image_upload(upload)
+        original_name = Path(str(upload.name or "")).name
+        upload.name = _safe_inline_image_name(original_name)
+        folder = "projects" if post.category == "projects" else "posts"
+        slug = post.slug or f"post-{post.pk}"
+        prefix = "" if post.published else "drafts/"
+        name = f"{prefix}{folder}/{slug}/inline/{uuid.uuid4().hex}/{upload.name}"
+        saved = media_storage.save(name, upload)
+        url = media_storage.url(saved)
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+    except OSError as exc:
+        return JsonResponse({"ok": False, "error": f"图片保存失败: {exc}"}, status=500)
+    return JsonResponse({
+        "ok": True,
+        "url": url,
+        "markdown": f"![{_inline_image_alt(original_name)}]({url})",
+        "filename": Path(str(original_name or "")).name,
+    })

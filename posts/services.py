@@ -3,28 +3,33 @@ Business-logic helpers extracted from views.py / admin.py.
 
 - parse_upload_file():  Parse an uploaded .md or .zip, return structured metadata.
 - process_markdown_content():  Create / update a Post from parsed data.
-- rewrite_image_paths():  Copy images to MEDIA_ROOT and fix Markdown references.
+- rewrite_image_paths():  Copy referenced images to public/draft media and fix Markdown references.
 - generate_summary():  Ask DeepSeek for a ~30-word English summary when description is empty.
 """
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import stat
 import urllib.request
 import uuid
+import warnings as python_warnings
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote, unquote
+from typing import Any, Callable
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
+from PIL import Image, UnidentifiedImageError
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -33,6 +38,7 @@ from django.utils.text import slugify
 from taggit.utils import parse_tags
 
 from .models import Post, Series, compute_content_hash, generate_series_slug, generate_unique_slug, validate_http_url
+from .storage import DRAFT_PREFIX, draft_media_url, get_private_media_root
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +65,21 @@ AI_REQUEST_TIMEOUT: float = max(
 )
 
 FRONT_MATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.DOTALL)
-IMG_PATTERN = re.compile(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+_CODE_SPAN_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)")
+_RAW_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_RAW_IMG_SRC_RE = re.compile(
+    r"(?P<prefix>(?<![\w-])src\s*=\s*)(?:(?P<quote>[\"'])(?P<quoted>.*?)(?P=quote)|(?P<bare>[^\s>]+))",
+    re.IGNORECASE | re.DOTALL,
+)
+_EXTRACTED_CONTENT_PREFIX_RE = re.compile(r"^content(?:-[0-9a-f]{8})?/")
+_MACOS_METADATA_NAMES = {".DS_Store", "Thumbs.db"}
+_UPLOAD_IMAGE_FORMATS = {
+    "png": "PNG",
+    "jpg": "JPEG",
+    "jpeg": "JPEG",
+    "gif": "GIF",
+    "webp": "WEBP",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -90,31 +110,389 @@ def clean_notion_filename(filename: str) -> str:
     return cleaned.strip() if cleaned.strip() else stem
 
 
+def normalize_markdown_text(text: str) -> str:
+    """Normalize BOM and line endings before front matter or content parsing."""
+    if not isinstance(text, str):
+        raise TypeError("Markdown 内容必须是字符串")
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _split_front_matter(text: str) -> tuple[dict[str, Any], str, bool]:
+    """Return ``(metadata, body, has_front_matter)`` with friendly YAML errors."""
+    match = FRONT_MATTER_RE.match(text)
+    if not match:
+        return {}, text, False
+    fm_raw, body = match.groups()
+    try:
+        meta = yaml.safe_load(fm_raw) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError("YAML front matter 格式无效，请检查 --- 之间的 YAML") from exc
+    if not isinstance(meta, dict):
+        raise ValueError("YAML front matter 必须是键值对")
+    return meta, body, True
+
+
+def _is_macos_metadata_path(filename: str) -> bool:
+    parts = [part for part in filename.replace("\\", "/").split("/") if part]
+    if "__MACOSX" in parts:
+        return True
+    if not parts:
+        return False
+    return parts[-1].startswith("._") or parts[-1] in _MACOS_METADATA_NAMES
+
+
+def _verify_upload_image(path: Path, extension: str) -> None:
+    """Validate Markdown/ZIP upload images the same way the HTML importer does."""
+    expected = _UPLOAD_IMAGE_FORMATS.get(extension.lower())
+    if expected is None:
+        raise ValueError(f"图片格式不受支持，已跳过: {path.name}")
+    try:
+        with python_warnings.catch_warnings():
+            python_warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                actual = (image.format or "").upper()
+                if actual != expected:
+                    raise ValueError(f"图片扩展名与内容不符，已跳过: {path.name}")
+                image.verify()
+    except (
+        UnidentifiedImageError, OSError, SyntaxError,
+        Image.DecompressionBombWarning, Image.DecompressionBombError,
+    ) as exc:
+        raise ValueError(f"图片校验失败，已跳过: {path.name}") from exc
+
+
 # ---------------------------------------------------------------------------
 # Image path rewriting
 # ---------------------------------------------------------------------------
-def rewrite_image_paths(
-    content: str,
-    slug: str,
-    temp_dir: Path,
-    images: list[Path],
-    copied_files: list[Path] | None = None,
-) -> tuple[str, list[str]]:
-    """Copy *images* into ``MEDIA_ROOT/posts/<slug>/`` and rewrite Markdown refs.
+@dataclass
+class _MarkdownImageEntry:
+    path: Path
+    relative: str
 
-    Handles URL-encoded filenames typical of Notion exports.
-    Returns ``(new_content, missing_refs)``.
+
+@dataclass
+class _MarkdownImageMatch:
+    start: int
+    end: int
+    destination_start: int
+    destination_end: int
+    destination: str
+
+
+def _image_path_variants(raw_path: str) -> set[str]:
+    """Return local relative-path spellings for a Markdown image destination.
+
+    External URLs, root-absolute paths and active URL schemes return an empty
+    set, so they are never treated as missing local assets.
     """
-    media_dir = Path(settings.MEDIA_ROOT) / "posts" / slug
-    media_dir.mkdir(parents=True, exist_ok=True)
+    if not isinstance(raw_path, str):
+        return set()
+    value = html_lib.unescape(raw_path).strip()
+    if not value:
+        return set()
+    if value.startswith("<") and value.endswith(">"):
+        value = value[1:-1].strip()
+    if not value:
+        return set()
+    value = value.replace("\\", "/")
+    if value.startswith("/"):
+        return set()
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return set()
+    if parsed.scheme or parsed.netloc:
+        return set()
 
-    image_map: dict[str, str] = {}
-    for img_path in images:
-        try:
-            rel_path = img_path.relative_to(temp_dir)
-        except ValueError:
-            rel_path = Path(img_path.name)
+    variants: set[str] = set()
+    current = value
+    for _ in range(3):
+        while current.startswith("./"):
+            current = current[2:]
+        if not current:
+            break
+        variants.add(current)
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    for candidate in list(variants):
+        normalized = posixpath.normpath(candidate)
+        if normalized not in {"", ".", ".."} and not normalized.startswith("../"):
+            variants.add(normalized)
+    variants.discard("")
+    return variants
 
+
+class _MarkdownImageResolver:
+    """Resolve image references by exact relative path, then unique basename."""
+
+    def __init__(self, temp_dir: Path | None, images: list[Path], md_path: str = "") -> None:
+        self.entries: list[_MarkdownImageEntry] = []
+        self.exact: dict[str, set[int]] = {}
+        self.basenames: dict[str, set[int]] = {}
+        seen: set[str] = set()
+        normalized_md_path = str(md_path or "").replace("\\", "/")
+        md_dir = posixpath.dirname(normalized_md_path) if normalized_md_path else ""
+
+        for image in images:
+            try:
+                dedupe_key = str(image.resolve())
+            except OSError:
+                dedupe_key = str(image)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+
+            relative = image.name
+            if temp_dir is not None:
+                try:
+                    relative = image.relative_to(temp_dir).as_posix()
+                except ValueError:
+                    relative = image.name
+            index = len(self.entries)
+            self.entries.append(_MarkdownImageEntry(path=image, relative=relative))
+
+            raw_candidates = [relative]
+            if md_dir:
+                raw_candidates.append(posixpath.relpath(relative, md_dir))
+            stripped = _EXTRACTED_CONTENT_PREFIX_RE.sub("", relative, count=1)
+            raw_candidates.append(stripped)
+
+            image_keys: set[str] = set()
+            for raw in raw_candidates:
+                image_keys.update(_image_path_variants(raw))
+            for key in image_keys:
+                self.exact.setdefault(key, set()).add(index)
+                basename = posixpath.basename(key)
+                if basename:
+                    self.basenames.setdefault(basename, set()).add(index)
+
+    def resolve(self, raw_path: str) -> _MarkdownImageEntry | None:
+        variants = _image_path_variants(raw_path)
+        if not variants:
+            return None
+        ids: set[int] = set()
+        for variant in variants:
+            ids.update(self.exact.get(variant, ()))
+        if len(ids) == 1:
+            return self.entries[next(iter(ids))]
+        if ids:
+            return None
+
+        # Compatibility fallback for exports that flatten paths: only accept a
+        # basename when it identifies exactly one image in the package.
+        basename_ids: set[int] = set()
+        for variant in variants:
+            basename_ids.update(self.basenames.get(posixpath.basename(variant), ()))
+        if len(basename_ids) == 1:
+            return self.entries[next(iter(basename_ids))]
+        return None
+
+
+def _find_markdown_image_match(text: str, start: int) -> _MarkdownImageMatch | None:
+    """Parse one inline Markdown image starting at ``text[start:start+2] == '!['``."""
+    i = start + 2
+    depth = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            if depth == 0:
+                break
+            depth -= 1
+        i += 1
+    if i >= len(text) or i + 1 >= len(text) or text[i + 1] != "(":
+        return None
+
+    p = i + 2
+    while p < len(text) and text[p] in " \t\n":
+        p += 1
+    destination_start = p
+
+    if p < len(text) and text[p] == "<":
+        q = p + 1
+        while q < len(text):
+            char = text[q]
+            if char == "\\":
+                q += 2
+                continue
+            if char == ">":
+                break
+            if char == "\n":
+                return None
+            q += 1
+        if q >= len(text) or text[q] != ">":
+            return None
+        destination = text[p + 1:q]
+        destination_start = p + 1
+        destination_end = q
+        q += 1
+    else:
+        q = p
+        depth = 0
+        while q < len(text):
+            char = text[q]
+            if char == "\\":
+                q += 2
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif char in " \t\n" and depth == 0:
+                break
+            q += 1
+        if q >= len(text):
+            return None
+        destination = text[p:q]
+        destination_end = q
+
+    while q < len(text) and text[q] in " \t\n":
+        q += 1
+    if q < len(text) and text[q] in "\"'(":
+        closer = ")" if text[q] == "(" else text[q]
+        q += 1
+        while q < len(text):
+            if text[q] == "\\":
+                q += 2
+                continue
+            if text[q] == closer:
+                break
+            q += 1
+        if q >= len(text):
+            return None
+        q += 1
+        while q < len(text) and text[q] in " \t\n":
+            q += 1
+    if q >= len(text) or text[q] != ")":
+        return None
+    return _MarkdownImageMatch(
+        start=start,
+        end=q + 1,
+        destination_start=destination_start,
+        destination_end=destination_end,
+        destination=destination,
+    )
+
+
+def _rewrite_raw_html_images(segment: str, transform: Callable[[str], str | None]) -> str:
+    def replace_tag(tag_match: re.Match) -> str:
+        def replace_src(src_match: re.Match) -> str:
+            value = src_match.group("quoted") if src_match.group("quoted") is not None else src_match.group("bare")
+            replacement = transform(value)
+            if replacement is None:
+                return src_match.group(0)
+            escaped = html_lib.escape(replacement, quote=True)
+            quote_char = src_match.group("quote")
+            if quote_char:
+                return f"{src_match.group('prefix')}{quote_char}{escaped}{quote_char}"
+            return f"{src_match.group('prefix')}{escaped}"
+
+        return _RAW_IMG_SRC_RE.sub(replace_src, tag_match.group(0))
+
+    return _RAW_IMG_TAG_RE.sub(replace_tag, segment)
+
+
+def _rewrite_markdown_segment(segment: str, transform: Callable[[str], str | None]) -> str:
+    parts: list[str] = []
+    cursor = 0
+    search_from = 0
+    while True:
+        start = segment.find("![", search_from)
+        if start < 0:
+            parts.append(segment[cursor:])
+            break
+        backslashes = 0
+        probe = start - 1
+        while probe >= 0 and segment[probe] == "\\":
+            backslashes += 1
+            probe -= 1
+        if backslashes % 2:
+            search_from = start + 2
+            continue
+        match = _find_markdown_image_match(segment, start)
+        if match is None:
+            search_from = start + 2
+            continue
+        replacement = transform(match.destination)
+        if replacement is None:
+            search_from = match.end
+            continue
+        parts.append(segment[cursor:match.destination_start])
+        parts.append(replacement)
+        cursor = match.destination_end
+        search_from = match.end
+    result = "".join(parts)
+    return _rewrite_raw_html_images(result, transform)
+
+
+def _rewrite_markdown_images(content: str, transform: Callable[[str], str | None]) -> str:
+    parts = _CODE_SPAN_RE.split(content)
+    return "".join(
+        part if index % 2 else _rewrite_markdown_segment(part, transform)
+        for index, part in enumerate(parts)
+    )
+
+
+def _rewrite_image_references(
+    content: str,
+    resolver: _MarkdownImageResolver,
+    url_for: Callable[[_MarkdownImageEntry], str],
+) -> tuple[str, list[str]]:
+    missing: list[str] = []
+
+    def transform(raw_path: str) -> str | None:
+        entry = resolver.resolve(raw_path)
+        if entry is not None:
+            return url_for(entry)
+        if _image_path_variants(raw_path):
+            missing.append(raw_path.strip())
+        return None
+
+    rewritten = _rewrite_markdown_images(content, transform)
+    return rewritten, list(dict.fromkeys(missing))
+
+
+def rewrite_markdown_media_urls(
+    content: str,
+    temp_dir: Path | None,
+    images: list[Path],
+    url_for: Callable[[Path], str],
+    *,
+    md_path: str = "",
+) -> tuple[str, list[str]]:
+    """Rewrite local image refs to caller-supplied URLs without copying files."""
+    resolver = _MarkdownImageResolver(temp_dir, images, md_path)
+    return _rewrite_image_references(content, resolver, lambda entry: url_for(entry.path))
+
+
+def _make_image_copier(
+    slug: str,
+    copied_files: list[Path] | None = None,
+    *,
+    private: bool = False,
+) -> Callable[[_MarkdownImageEntry], str]:
+    """Build a lazy, concurrency-safe copier shared by one or more fields."""
+    if private:
+        media_dir = get_private_media_root() / "posts" / slug
+    else:
+        media_dir = Path(settings.MEDIA_ROOT) / "posts" / slug
+    url_cache: dict[str, str] = {}
+
+    def copy_and_url(entry: _MarkdownImageEntry) -> str:
+        cache_key = str(entry.path)
+        if cache_key in url_cache:
+            return url_cache[cache_key]
+        img_path = entry.path
         decoded_name = unquote(img_path.name)
         # URL-encoded ZIP names may decode to path separators. Only a basename
         # may ever be used below the per-post media directory.
@@ -122,62 +500,91 @@ def rewrite_image_paths(
         safe_name = decoded_basename.replace(" ", "_") or "image.png"
         base_stem = Path(safe_name).stem
         base_suffix = Path(safe_name).suffix
-        target_path = media_dir / safe_name
         counter = 1
-        while target_path.exists():
-            safe_name = f"{base_stem}_{counter}{base_suffix}"
-            target_path = media_dir / safe_name
-            counter += 1
+        copied_target: Path | None = None
+        try:
+            media_dir.mkdir(parents=True, exist_ok=True)
+        except FileExistsError:
+            # A concurrent request created the same directory between the
+            # exists check and mkdir on platforms where that race is visible.
+            pass
 
-        if copied_files is not None:
-            # Track the destination before copying so a partial write is also
-            # removed if validation, storage, or the subsequent DB save fails.
-            copied_files.append(target_path)
-        shutil.copy2(img_path, target_path)
-        media_url = f"{settings.MEDIA_URL}posts/{slug}/{quote(safe_name)}"
+        while copied_target is None:
+            candidate_name = safe_name if counter == 1 else f"{base_stem}_{counter - 1}{base_suffix}"
+            target_path = media_dir / candidate_name
+            try:
+                # Reserve the final name atomically. A concurrent request for
+                # the same slug must never share a cleanup-able destination.
+                destination = target_path.open("xb")
+            except FileExistsError:
+                counter += 1
+                continue
 
-        name = img_path.name
-        rel_str = str(rel_path).replace("\\", "/")
-        name_encoded = quote(name)
-        decoded_encoded = quote(decoded_name)
+            if copied_files is not None:
+                # Track the destination before writing so a partial copy is
+                # also removed if validation/storage/DB later fails.
+                copied_files.append(target_path)
+            try:
+                with destination, img_path.open("rb") as source:
+                    shutil.copyfileobj(source, destination, length=1024 * 1024)
+                try:
+                    shutil.copystat(img_path, target_path)
+                except OSError:
+                    pass
+            except Exception:
+                target_path.unlink(missing_ok=True)
+                if copied_files is not None and target_path in copied_files:
+                    copied_files.remove(target_path)
+                raise
+            copied_target = target_path
+            safe_name = candidate_name
 
-        for ref in [
-            name, decoded_name,
-            f"./{name}", f"./{decoded_name}",
-            f"assets/{name}", f"assets/{decoded_name}",
-            f"./assets/{name}", f"./assets/{decoded_name}",
-            f"images/{name}", f"./images/{name}",
-            name_encoded, decoded_encoded,
-            f"./{name_encoded}", f"./{decoded_encoded}",
-            rel_str, quote(rel_str),
-            str(rel_path), str(rel_path).replace("\\", "/"),
-        ]:
-            image_map[ref] = media_url
+        if private:
+            media_url = draft_media_url(f"{DRAFT_PREFIX}posts/{slug}/{safe_name}")
+        else:
+            media_url = f"{settings.MEDIA_URL}posts/{slug}/{quote(safe_name)}"
+        url_cache[cache_key] = media_url
+        return media_url
 
+    return copy_and_url
+
+
+def rewrite_image_paths(
+    content: str,
+    slug: str,
+    temp_dir: Path | None,
+    images: list[Path],
+    copied_files: list[Path] | None = None,
+    *,
+    md_path: str = "",
+    private: bool = False,
+) -> tuple[str, list[str]]:
+    """Copy only referenced images into posts/<slug>/ (public or private) and rewrite refs."""
+    resolver = _MarkdownImageResolver(temp_dir, images, md_path)
+    copier = _make_image_copier(slug, copied_files, private=private)
+    return _rewrite_image_references(content, resolver, copier)
+
+
+def rewrite_markdown_fields(
+    fields: dict[str, str],
+    slug: str,
+    temp_dir: Path | None,
+    images: list[Path],
+    copied_files: list[Path] | None = None,
+    *,
+    md_path: str = "",
+    private: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Rewrite image refs across several Markdown fields with one copy cache."""
+    resolver = _MarkdownImageResolver(temp_dir, images, md_path)
+    copier = _make_image_copier(slug, copied_files, private=private)
+    rewritten: dict[str, str] = {}
     missing: list[str] = []
-
-    def _replace(match: re.Match) -> str:
-        alt, path = match.group(1), match.group(2)
-        if path in image_map:
-            return f"![{alt}]({image_map[path]})"
-        decoded = unquote(path)
-        if decoded in image_map:
-            return f"![{alt}]({image_map[decoded]})"
-        double_decoded = unquote(decoded)
-        if double_decoded in image_map:
-            return f"![{alt}]({image_map[double_decoded]})"
-        normalized = path.lstrip("./").replace("\\", "/")
-        decoded_norm = unquote(normalized)
-        for orig, url in image_map.items():
-            orig_decoded = unquote(orig)
-            if decoded_norm == orig_decoded.lstrip("./").replace("\\", "/"):
-                return f"![{alt}]({url})"
-            if decoded_norm.endswith(Path(orig_decoded).name):
-                return f"![{alt}]({url})"
-        missing.append(path)
-        return match.group(0)
-
-    return IMG_PATTERN.sub(_replace, content), missing
+    for name, text in fields.items():
+        new_text, field_missing = _rewrite_image_references(text or "", resolver, copier)
+        rewritten[name] = new_text
+        missing.extend(field_missing)
+    return rewritten, list(dict.fromkeys(missing))
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +641,8 @@ def extract_zip_safely(
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            if _is_macos_metadata_path(info.filename):
+                continue
             target_path = extract_dir / info.filename
             if not is_safe_path(extract_dir, target_path):
                 warnings.append(f"跳过危险路径: {info.filename}")
@@ -278,6 +687,8 @@ def _extract_zip_into(
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            if _is_macos_metadata_path(info.filename):
+                continue
             target_path = dest / info.filename
             if not is_safe_path(dest, target_path):
                 warnings.append(f"跳过危险路径: {info.filename}")
@@ -317,7 +728,10 @@ def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str,
     import tempfile
 
     filename = uploaded_file.name.lower()
-    result: dict[str, Any] = {"warnings": [], "image_count": 0, "md_filename": "", "assets": []}
+    result: dict[str, Any] = {
+        "warnings": [], "image_count": 0, "md_filename": "", "md_rel_path": "",
+        "assets": [], "meta_series": "", "meta_series_order": "",
+    }
     staging_dir: Path | None = None
     media: list[Path] = []
 
@@ -346,7 +760,12 @@ def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str,
                 media.extend(more_media)
                 if md_path is None and depth < 3:
                     with zipfile.ZipFile(zip_path, "r") as zf:
-                        inner_infos = [info for info in zf.infolist() if not info.is_dir() and info.filename.lower().endswith(".zip")]
+                        inner_infos = [
+                            info for info in zf.infolist()
+                            if not info.is_dir()
+                            and info.filename.lower().endswith(".zip")
+                            and not _is_macos_metadata_path(info.filename)
+                        ]
                         for info in inner_infos:
                             if budget.nested_archives >= MAX_NESTED_ARCHIVES:
                                 result["warnings"].append("嵌套 ZIP 数量超过限制，剩余压缩包未展开")
@@ -372,16 +791,31 @@ def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str,
                 raise ValueError("ZIP 文件中未找到 .md 文件")
             if nested_found:
                 result["warnings"].append("检测到 Notion 多层嵌套 ZIP，已自动解开内层压缩包")
-            text = md_path.read_text(encoding="utf-8")
+            text = normalize_markdown_text(md_path.read_text(encoding="utf-8"))
             result["md_filename"] = md_path.name
+            result["md_rel_path"] = md_path.relative_to(staging_dir).as_posix()
 
         elif filename.endswith(".md"):
             if uploaded_file.size > MAX_FILE_SIZE:
                 raise ValueError("Markdown 文件不能超过 10MB")
-            text = uploaded_file.read().decode("utf-8")
+            text = normalize_markdown_text(uploaded_file.read().decode("utf-8"))
             result["md_filename"] = Path(uploaded_file.name).name
         else:
             raise ValueError("不支持的文件格式，请上传 .md 或 .zip 文件")
+
+        if staging_dir:
+            valid_media: list[Path] = []
+            for asset in media:
+                extension = asset.suffix.lower().lstrip(".")
+                if extension in ALLOWED_IMAGE_EXTENSIONS:
+                    try:
+                        _verify_upload_image(asset, extension)
+                    except ValueError as exc:
+                        result["warnings"].append(str(exc))
+                        asset.unlink(missing_ok=True)
+                        continue
+                valid_media.append(asset)
+            media = valid_media
 
         result["staging_dir"] = str(staging_dir) if staging_dir else ""
         if staging_dir:
@@ -395,17 +829,9 @@ def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str,
                 })
             result["image_count"] = sum(a["kind"] == "image" for a in result["assets"])
 
-        m = FRONT_MATTER_RE.match(text)
-        if m:
-            fm_raw, body = m.groups()
-            meta = yaml.safe_load(fm_raw) or {}
-            if not isinstance(meta, dict):
-                raise ValueError("YAML front matter 必须是键值对")
-            result["has_frontmatter"] = True
-        else:
-            meta = {}
-            body = text
-            result["has_frontmatter"] = False
+        meta, body, has_frontmatter = _split_front_matter(text)
+        result["has_frontmatter"] = has_frontmatter
+        if not has_frontmatter:
             result["warnings"].append("未检测到 YAML front matter")
 
         title = meta.get("title") or extract_title_from_markdown(body) or ""
@@ -432,8 +858,21 @@ def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str,
             "demo_url": str(meta.get("demo_url") or ""),
             "paper_url": str(meta.get("paper_url") or ""),
             "project_featured": str(meta.get("project_featured", "")).lower() in {"1", "true", "yes", "on"},
+            "meta_series": str(meta.get("series") or "").strip(),
+            "meta_series_order": str(meta.get("series_order") or "").strip(),
         })
         return result
+    except ValueError:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    except (
+        zipfile.BadZipFile, zipfile.LargeZipFile,
+        NotImplementedError, RuntimeError, EOFError, zlib.error,
+    ) as exc:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise ValueError("无效、损坏或不受支持的 ZIP 文件") from exc
     except Exception:
         if staging_dir:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -455,9 +894,11 @@ def process_markdown_content(
     temp_dir: Path | None,
     *,
     md_filename: str = "",
+    md_path: str = "",
     overrides: dict[str, Any] | None = None,
     update_existing: bool = False,
     copied_files: list[Path] | None = None,
+    private: bool | None = None,
 ) -> tuple[Post, bool, list[str]]:
     """Validate and save content without silently overwriting an existing slug.
 
@@ -473,15 +914,12 @@ def process_markdown_content(
         return overrides[key] if key in overrides else fallback
 
     try:
-        match = FRONT_MATTER_RE.match(text)
-        if match:
-            fm_raw, body = match.groups()
-            meta = yaml.safe_load(fm_raw) or {}
-            if not isinstance(meta, dict):
-                raise ContentProcessError("YAML front matter 必须是键值对", "content")
-        else:
-            meta = {}
-            body = text
+        text = normalize_markdown_text(text)
+        try:
+            meta, body, has_frontmatter = _split_front_matter(text)
+        except ValueError as exc:
+            raise ContentProcessError(str(exc), "content") from exc
+        if not has_frontmatter:
             warnings.append("未检测到 YAML front matter，已使用手动填写的元数据")
 
         title = str(value("title", meta.get("title")) or "").strip()
@@ -516,6 +954,7 @@ def process_markdown_content(
             raise ContentProcessError("分类无效", "category")
         description = str(value("description", meta.get("description")) or "").strip()
         published = bool(value("published", True))
+        use_private_media = (not published) if private is None else bool(private)
 
         project_values = {}
         if category == "projects":
@@ -558,48 +997,49 @@ def process_markdown_content(
         content = body.strip()
         if not content:
             raise ContentProcessError("正文不能为空", "content")
-        if images and temp_dir:
-            content, missing = rewrite_image_paths(content, slug, temp_dir, images, copied)
-            if missing:
-                warnings.append(f"以下图片引用未找到: {', '.join(missing)}")
+        content, missing = rewrite_image_paths(
+            content, slug, temp_dir, images, copied, md_path=md_path, private=use_private_media,
+        )
+        if missing:
+            warnings.append(f"以下图片引用未找到: {', '.join(missing)}")
 
         existing_by_hash = Post.objects.filter(content_hash=compute_content_hash(content)).exclude(slug=slug).first()
         if existing_by_hash:
             warnings.append(f"警告: 发现内容相同的文章「{existing_by_hash.title}」")
 
-        series_instance = None
-        series_order = value("series_order", None)
-        if "series" in overrides:
-            series_instance = overrides["series"]
-        elif "series_id" in overrides:
-            series_id = str(overrides["series_id"] or "").strip()
-            if series_id:
-                try:
-                    series_instance = Series.objects.get(pk=int(series_id))
-                except (ValueError, Series.DoesNotExist) as exc:
-                    raise ContentProcessError("所选系列不存在", "series_id") from exc
-        elif meta.get("series"):
-            series_name = str(meta["series"]).strip()
-            series_slug = slugify(series_name) or generate_series_slug(series_name)
-            series_instance, series_created = Series.objects.get_or_create(
-                slug=series_slug,
-                defaults={"title": series_name, "description": f"自动创建的系列：{series_name}"},
-            )
-            if series_created:
-                warnings.append(f"已自动创建系列「{series_name}」")
-        if series_order in ("", None) and series_instance is not None and "series_order" not in overrides:
-            series_order = meta.get("series_order")
-        if series_order in ("", None):
-            series_order = None
-        else:
-            try:
-                series_order = int(series_order)
-                if series_order < 1:
-                    raise ValueError
-            except (TypeError, ValueError) as exc:
-                raise ContentProcessError("系列内排序必须是大于 0 的整数", "series_order") from exc
-
         with transaction.atomic():
+            series_instance = None
+            series_order = value("series_order", None)
+            if "series" in overrides:
+                series_instance = overrides["series"]
+            elif "series_id" in overrides:
+                series_id = str(overrides["series_id"] or "").strip()
+                if series_id:
+                    try:
+                        series_instance = Series.objects.get(pk=int(series_id))
+                    except (ValueError, Series.DoesNotExist) as exc:
+                        raise ContentProcessError("所选系列不存在", "series_id") from exc
+            elif meta.get("series"):
+                series_name = str(meta["series"]).strip()
+                series_slug = slugify(series_name) or generate_series_slug(series_name)
+                series_instance, series_created = Series.objects.get_or_create(
+                    slug=series_slug,
+                    defaults={"title": series_name, "description": f"自动创建的系列：{series_name}"},
+                )
+                if series_created:
+                    warnings.append(f"已自动创建系列「{series_name}」")
+            if series_order in ("", None) and series_instance is not None and "series_order" not in overrides:
+                series_order = meta.get("series_order")
+            if series_order in ("", None):
+                series_order = None
+            else:
+                try:
+                    series_order = int(series_order)
+                    if series_order < 1:
+                        raise ValueError
+                except (TypeError, ValueError) as exc:
+                    raise ContentProcessError("系列内排序必须是大于 0 的整数", "series_order") from exc
+
             post = existing or Post(slug=slug)
             created = existing is None
             common_values = {

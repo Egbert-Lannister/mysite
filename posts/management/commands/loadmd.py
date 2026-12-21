@@ -10,6 +10,7 @@ from django.utils import timezone
 from taggit.utils import parse_tags
 
 from posts.models import Post, generate_unique_slug
+from posts.services import normalize_markdown_text
 
 FRONT_MATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.DOTALL)
 
@@ -31,13 +32,20 @@ class Command(BaseCommand):
         created = 0
         updated = 0
         for file_path in md_files:
-            text = file_path.read_text(encoding="utf-8")
+            text = normalize_markdown_text(file_path.read_text(encoding="utf-8"))
             m = FRONT_MATTER_RE.match(text)
             if not m:
                 self.stdout.write(self.style.WARNING(f"Skip (no front-matter): {file_path}"))
                 continue
             fm_raw, body = m.groups()
-            meta = yaml.safe_load(fm_raw) or {}
+            try:
+                meta = yaml.safe_load(fm_raw) or {}
+            except yaml.YAMLError as exc:
+                self.stderr.write(self.style.ERROR(f"Skip (invalid YAML): {file_path}: {exc}"))
+                continue
+            if not isinstance(meta, dict):
+                self.stderr.write(self.style.ERROR(f"Skip (front matter must be a mapping): {file_path}"))
+                continue
 
             title = meta.get("title") or file_path.stem
             date_str = meta.get("date")
@@ -69,6 +77,13 @@ class Command(BaseCommand):
                 digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
                 stem = slugify(file_path.stem)[:25] or "article"
                 slug = f"import-{stem}-{digest}"
+
+            existing = Post.objects.filter(slug=slug).first()
+            if existing and (existing.category == "projects") != (category == "projects"):
+                self.stderr.write(self.style.ERROR(
+                    f"Skip (cannot convert between article and project by slug): {file_path}"
+                ))
+                continue
 
             post, is_created = Post.objects.update_or_create(
                 slug=slug,

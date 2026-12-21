@@ -19,6 +19,7 @@ from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
+from PIL import Image
 from taggit.models import Tag
 
 from .models import Post, Series, compute_content_hash, generate_series_slug, generate_unique_slug
@@ -219,9 +220,11 @@ class ZipUploadServiceTests(TestCase):
     def test_parse_upload_file_unwraps_double_nested_zip(self):
         """Notion sometimes wraps the export inside another zip; we should auto-unwrap."""
         # Inner zip = real Notion export (md + image)
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (2, 2), "navy").save(image_buffer, format="PNG")
         inner_buf = self._make_zip({
             "Some Notion Page 1234567890abcdef.md": b"# Notion Title\n\nBody",
-            "Some Notion Page 1234567890abcdef/img.png": b"PNG",
+            "Some Notion Page 1234567890abcdef/img.png": image_buffer.getvalue(),
         })
         outer_buf = self._make_zip({"Export-abc.zip": inner_buf.getvalue()})
 

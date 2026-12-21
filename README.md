@@ -114,7 +114,8 @@ mysite/
 │   ├── detail.html      # Article page with TOC, Giscus
 │   └── admin/           # Custom admin templates
 ├── content/             # Sample markdown posts
-├── media/               # Uploaded images
+├── media/               # Public media for published content
+├── private_media/       # Draft-only media (not publicly served)
 └── staticfiles/         # Collected static files
 ```
 
@@ -162,6 +163,60 @@ Your markdown content here...
 | `/techblog/search/?q=` | Search results |
 | `/rss.xml` | RSS feed |
 | `/admin/` | Django admin |
+
+## Upload Workflow and Staging Cleanup
+
+Admin uploads support article Markdown/ZIP, project HTML ZIPs, and legacy project Markdown/ZIPs. Every mode enters a preview/editor before saving a draft or publishing. HTML imports keep only allow-listed markup; `data-title`, `data-description`, `data-group`, and `data-section` are stored as `ProjectMedia` metadata while the public page renders the sanitized inline HTML and `figcaption`.
+
+Draft uploads that have not been saved as a Post are persisted automatically in the database (`UploadDraft`), isolated by the logged-in account. Uploading a ZIP, opening a blank editor, or changing media/cover immediately writes the draft; field edits in the preview editor are debounced and autosaved after about 1.6 seconds. After logging out, switching browsers, or logging back in later, the same account can find the draft under “我的草稿” on the upload article/project pages, then continue editing or delete it. Each account keeps at most 8 drafts per type (`UPLOAD_MAX_SESSION_DRAFTS`); older drafts and their staging files are evicted automatically.
+
+Uploaded images/videos are still staged under the system temp directory (or `TMPDIR`/`TEMP`) as `upload_*` / `project_*` directories; the autosaved draft stores the content, metadata, asset list, and staging path. Successful save/publish, explicit deletion, or limit eviction removes the staging directory immediately. `cleanup_upload_staging` remains an optional manual command for old/orphaned temp directories (TTL default 72 hours); it is not scheduled by cron or any scheduler. Run a dry-run first:
+
+```bash
+python manage.py cleanup_upload_staging --dry-run
+python manage.py cleanup_upload_staging --ttl-hours 72
+```
+
+No cron job or scheduler is installed for this command. The limits are configurable through `UPLOAD_STAGING_TTL_HOURS`, `UPLOAD_MAX_SESSION_DRAFTS`, and `UPLOAD_MAX_PROJECT_MEDIA`.
+
+### Admin Markdown Editor (Atomic Editor)
+
+The article preview/editor, structured project editor, and the standard admin change forms for existing articles/projects now embed [Atomic Editor](https://github.com/kenforthewin/atomic-editor) (`0.6.2`, MIT). It is built on CodeMirror 6 and provides Obsidian-style inline live preview while keeping raw Markdown as the single source of truth. The existing server-side Markdown + bleach preview remains beside/below the editor as the final rendering reference, and draft autosave continues to work because the editor synchronizes the hidden textarea and dispatches `input` events.
+
+Images can be added by dragging PNG/JPG/JPEG/GIF/WebP files into the editor, pasting an image from the clipboard, or clicking “插入图片” in the editor toolbar:
+
+- In upload drafts (article/project preview), uploads are stored under the draft's staging directory as `inline/<uuid>/...`, added to the draft's `assets`, and inserted as relative-path Markdown. Saving/publishing migrates them through the existing draft-private/public media pipeline.
+- In the standard admin for an existing article/project, files are written directly to the media library: published posts use public `media/posts|projects/<slug>/inline/...`; unpublished drafts use private `drafts/...`, which the existing draft-media publish logic moves to public URLs.
+
+Upload endpoints require a staff account, the matching content add/change permission, and CSRF; upload-draft endpoints also verify draft ownership. Files must have an allowed image extension and pass Pillow validation, are limited by `UPLOAD_MAX_FILE_SIZE` (10MB default), and the frontend accepts at most 20 images per drop. **Dropping/selecting two or more images at once creates a first-class Gallery block (not a table)**: images are laid out in two columns (2 or 4 images) or three columns (3 or 5+ images; six images become 3×2), wrapping onto equal-width rows. A single image remains a normal Markdown image block.
+
+The Gallery block in Atomic Editor supports: drag the top-left handle to reorder; drag the bottom-right handle to resize an image's column span (1 through the current column count, stored as `{span=N}`); edit captions inline below each image (stored in the Markdown alt); remove with the top-right `×`; choose 2/3/4 columns from the toolbar; and drop more images directly onto the gallery to append them. The public renderer converts it into semantic `div`/`span` markup (no `table`) with borderless equal 16:10 cells (`object-fit: contain`) and captions. Earlier table-based image grids still render through the `.image-grid-table` compatibility path; ordinary tables mixing text and images are unaffected.
+
+The gallery is stored as hidden comment fences around ordinary Markdown image lines, e.g. `<!-- atomic-gallery:start cols=3 -->`, `<!-- ![caption](url) {span=2} -->`, `<!-- atomic-gallery:end -->`. This keeps the existing upload, copy/rewrite, private draft media, and publish migration pipeline working. Editor resizing means column-span width, not free pixel-level resizing; absolute positioning and alignment controls are not implemented (those would require a different layout model).
+
+Frontend source lives in `frontend/atomic-editor/`; built assets are committed under `static/admin/atomic-editor/`, so Node is not needed at runtime. Rebuild after frontend changes:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run build:editor
+```
+
+Building requires Node.js 20+ and pnpm. If JavaScript fails to load, the original textarea remains visible and usable.
+
+### Draft Media Privacy
+
+Saving a draft (article, structured project, or HTML project) keeps its inline images/videos, `ProjectMedia` files, and project cover out of `MEDIA_ROOT`. Draft files are stored under `private_media/` (by default the sibling of `MEDIA_ROOT`; set `PRIVATE_MEDIA_ROOT` to override it) with storage names prefixed by `drafts/`. Stored URLs point at the staff-only `/admin/draft-media/...` view, which requires an active staff account plus `view`/`change` permission for the matching content type. Anonymous users and ordinary accounts cannot read these files, and the same files do not exist under `/media/...`.
+
+Publishing moves the post's draft media into the public `MEDIA_ROOT` paths and rewrites Markdown/HTML URLs, project covers, and `ProjectMedia` database names back to `/media/...`. This happens when an upload workflow publishes, when the standard admin changes a draft to published, and through the `make_published` admin action. Drafts created in the standard admin (including newly uploaded inline media and covers) and media uploaded to an existing draft also stay private. Withdrawing a post through the admin change form or `make_unpublished` moves its own media back to private storage; an inline public file that is still referenced by another published post is left public so that post does not break.
+
+For unpublished posts created before this change, run the one-time migration once (a normal admin save of each draft also triggers it):
+
+```bash
+python manage.py privatize_draft_media --dry-run
+python manage.py privatize_draft_media
+```
+
+Deployment note: serve `/media/` from `MEDIA_ROOT` only. `private_media/` must not be mapped to a public static path; `/admin/draft-media/...` is authenticated by Django and is the only supported way to preview draft media.
 
 ## License
 

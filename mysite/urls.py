@@ -15,7 +15,13 @@ from posts import admin_uploads
 urlpatterns = [
     # Upload routes under /admin/ — wrapped with admin_view for full Unfold context
     path('admin/upload/', admin.site.admin_view(admin_uploads.admin_upload), name='admin_upload'),
+    path('admin/upload/autosave/', admin.site.admin_view(admin_uploads.admin_upload_autosave), name='admin_upload_autosave'),
+    path('admin/upload/inline-image/', admin.site.admin_view(admin_uploads.admin_upload_inline_image), name='admin_upload_inline_image'),
+    path('admin/upload/asset/<str:token>/<path:asset_path>', admin.site.admin_view(admin_uploads.admin_upload_asset), name='admin_upload_asset'),
     path('admin/project-upload/', admin.site.admin_view(admin_uploads.admin_project_upload), name='admin_project_upload'),
+    path('admin/project-upload/autosave/', admin.site.admin_view(admin_uploads.admin_project_upload_autosave), name='admin_project_upload_autosave'),
+    path('admin/project-upload/inline-image/', admin.site.admin_view(admin_uploads.admin_project_upload_inline_image), name='admin_project_upload_inline_image'),
+    path('admin/project-upload/asset/<str:token>/<path:asset_path>', admin.site.admin_view(admin_uploads.admin_project_upload_asset), name='admin_project_upload_asset'),
     path('admin/project-upload/blank/', admin.site.admin_view(admin_uploads.admin_project_upload_blank), name='admin_project_upload_blank'),
     path('admin/project-upload/preview/', admin.site.admin_view(admin_uploads.admin_project_upload_preview), name='admin_project_upload_preview'),
     path('admin/upload/blank/', admin.site.admin_view(admin_uploads.admin_upload_blank), name='admin_upload_blank'),
@@ -39,6 +45,16 @@ urlpatterns = [
         'admin/upload-cover-image/',
         admin.site.admin_view(posts_views.upload_cover_image),
         name='admin_upload_cover_image',
+    ),
+    path(
+        'admin/posts/inline-image/',
+        admin.site.admin_view(admin_uploads.admin_post_inline_image),
+        name='admin_post_inline_image',
+    ),
+    path(
+        'admin/draft-media/<path:media_path>',
+        admin.site.admin_view(posts_views.draft_media),
+        name='admin_draft_media',
     ),
     # Django admin
     path('admin/', admin.site.urls),

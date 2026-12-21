@@ -1,27 +1,27 @@
 from __future__ import annotations
 
-import shutil
+import mimetypes
 from pathlib import Path
 
 from django.conf import settings
-from django.contrib import messages
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db.models import Prefetch, Q
-from django.http import JsonResponse
+from django.http import FileResponse, Http404, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.translation import gettext
 from django.views.decorators.http import require_POST
 
+from .admin_uploads import draft_for_preview_token, rewrite_preview_markdown
+from .html_import import sanitize_project_html
 from .models import Post, ProjectMedia, Series
 from .project_layout import build_media_sections, layout_media_group
 from .services import (
     ALLOWED_IMAGE_EXTENSIONS,
     generate_summary,
     generate_tags,
-    parse_upload_file,
-    process_markdown_content,
 )
+from .storage import get_private_media_root
 from .utils import render_markdown_with_toc
 
 
@@ -31,6 +31,58 @@ from .utils import render_markdown_with_toc
 def _require_any_permission(request, *permissions):
     if not any(request.user.has_perm(permission) for permission in permissions):
         raise PermissionDenied
+
+
+_ARTICLE_DRAFT_MEDIA_PERMS = ("posts.view_post", "posts.change_post")
+_PROJECT_DRAFT_MEDIA_PERMS = ("posts.view_project", "posts.change_project")
+_ANY_DRAFT_MEDIA_PERMS = _ARTICLE_DRAFT_MEDIA_PERMS + _PROJECT_DRAFT_MEDIA_PERMS
+_DRAFT_MEDIA_DIRS = {"posts", "projects", "project_covers"}
+
+
+def _draft_media_permissions(relative_path):
+    """Pick the content permission family for a private draft media path."""
+    parts = relative_path.split("/")
+    slug = parts[1] if len(parts) >= 3 else ""
+    post = Post.objects.filter(slug=slug).only("category").first() if slug else None
+    if parts[0] in {"projects", "project_covers"}:
+        return _PROJECT_DRAFT_MEDIA_PERMS
+    if post is not None:
+        if post.category == "projects":
+            return _PROJECT_DRAFT_MEDIA_PERMS
+        return _ARTICLE_DRAFT_MEDIA_PERMS
+    # The post slug may have changed after the media was stored; any content
+    # read permission is enough to preview it.
+    return _ANY_DRAFT_MEDIA_PERMS
+
+
+def draft_media(request, media_path):
+    """Serve private draft media to staff with the relevant content permission."""
+    if request.method not in {"GET", "HEAD"}:
+        return HttpResponseNotAllowed(["GET", "HEAD"])
+    relative = str(media_path or "").replace("\\", "/").lstrip("/")
+    parts = relative.split("/")
+    if (
+        not relative
+        or any(part in {"", ".", ".."} for part in parts)
+        or parts[0] not in _DRAFT_MEDIA_DIRS
+        or len(parts) < 3
+    ):
+        raise Http404
+    if not any(request.user.has_perm(permission) for permission in _draft_media_permissions(relative)):
+        raise PermissionDenied
+    private_root = get_private_media_root()
+    try:
+        candidate = (private_root / relative).resolve()
+        candidate.relative_to(private_root.resolve())
+    except (OSError, ValueError) as exc:
+        raise Http404 from exc
+    if not candidate.is_file():
+        raise Http404
+    content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+    response = FileResponse(candidate.open("rb"), content_type=content_type)
+    response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 PROJECT_CARD_MEDIA_PRIORITY = {"framework": 0, "method": 1, "results": 2, "comparison": 3, "gallery": 4}
@@ -248,265 +300,50 @@ def project_detail(request, slug: str):
     })
 
 
-# ---------------------------------------------------------------------------
-# Admin upload views (thin wrappers around services)
-# ---------------------------------------------------------------------------
-def admin_upload(request):
-    """Step 1: Upload file -> parse -> redirect to preview."""
-    category_choices = Post.CATEGORY_CHOICES
-
-    if request.method == "POST":
-        uploaded_file = request.FILES.get("upload_file")
-        if not uploaded_file:
-            messages.error(request, "请选择要上传的文件")
-            return redirect("admin_upload")
-
-        try:
-            parsed = parse_upload_file(uploaded_file)
-        except ValueError as e:
-            messages.error(request, str(e))
-            return redirect("admin_upload")
-        except Exception as e:
-            messages.error(request, f"处理文件时出错：{e}")
-            return redirect("admin_upload")
-
-        request.session["upload_preview"] = {
-            "title": parsed["title"],
-            "slug": parsed["slug"],
-            "description": parsed["description"],
-            "category": parsed["category"],
-            "tags": parsed["tags"],
-            "date": parsed["date"],
-            "content": parsed["content"],
-            "image_count": parsed["image_count"],
-            "staging_dir": parsed["staging_dir"],
-            "md_filename": parsed["md_filename"],
-            "has_frontmatter": parsed["has_frontmatter"],
-            "warnings": parsed["warnings"],
-            "series_id": "",
-            "series_order": "",
-            "mode": "upload",
-        }
-        return redirect("admin_upload_preview")
-
-    from django.contrib import admin as django_admin
-    context = django_admin.site.each_context(request)
-    context.update({
-        "category_choices": category_choices,
-        "title": "上传文章",
-        "content_title": "上传文章",
-    })
-    return render(request, "admin/upload.html", context)
-
-
-def admin_project_upload(request):
-    """Project-specific upload entry point."""
-    if request.method == "POST":
-        uploaded_file = request.FILES.get("upload_file")
-        if not uploaded_file:
-            messages.error(request, "请选择项目 Markdown 或 ZIP 文件")
-            return redirect("admin_project_upload")
-        try:
-            parsed = parse_upload_file(uploaded_file)
-        except Exception as exc:
-            messages.error(request, f"处理项目文件失败：{exc}")
-            return redirect("admin_project_upload")
-        parsed["category"] = "projects"
-        parsed["mode"] = "project_upload"
-        parsed["project_status"] = parsed.get("project_status", "active")
-        request.session["project_upload_preview"] = parsed
-        return redirect("admin_project_upload_preview")
-
-    from django.contrib import admin as django_admin
-    context = django_admin.site.each_context(request)
-    context.update({"title": "上传项目", "content_title": "上传项目"})
-    return render(request, "admin/project_upload.html", context)
-
-
-def admin_project_upload_blank(request):
-    """Start an empty project editor without an upload file."""
-    request.session["project_upload_preview"] = {
-        "title": "", "slug": "", "description": "", "category": "projects",
-        "tags": "", "date": "", "content": "", "image_count": 0,
-        "staging_dir": "", "md_filename": "", "has_frontmatter": False,
-        "warnings": [], "mode": "project_blank", "project_status": "active",
-        "project_tech_stack": "", "github_url": "", "demo_url": "",
-        "paper_url": "", "project_featured": False,
-    }
-    return redirect("admin_project_upload_preview")
-
-
-def admin_project_upload_preview(request):
-    """Preview and publish a project with project-specific metadata."""
-    preview_data = request.session.get("project_upload_preview")
-    if not preview_data:
-        messages.error(request, "没有待预览的项目，请先上传项目文件")
-        return redirect("admin_project_upload")
-
-    if request.method == "POST":
-        overrides = {
-            "title": request.POST.get("title", "").strip(),
-            "slug": request.POST.get("slug", "").strip(),
-            "description": request.POST.get("description", "").strip(),
-            "tags": request.POST.get("tags", "").strip(),
-            "date": request.POST.get("date", "").strip(),
-            "category": "projects",
-            "project_status": request.POST.get("project_status", "active").strip(),
-            "project_tech_stack": request.POST.get("project_tech_stack", "").strip(),
-            "github_url": request.POST.get("github_url", "").strip(),
-            "demo_url": request.POST.get("demo_url", "").strip(),
-            "paper_url": request.POST.get("paper_url", "").strip(),
-            "project_featured": request.POST.get("project_featured", ""),
-        }
-        text = request.POST.get("content", "").strip() or preview_data.get("content", "")
-        if not text:
-            messages.error(request, "项目正文不能为空")
-            return redirect("admin_project_upload_preview")
-
-        staging_dir = preview_data.get("staging_dir", "")
-        temp_dir = Path(staging_dir) if staging_dir and Path(staging_dir).exists() else None
-        images = [f for f in temp_dir.rglob("*") if f.is_file() and f.suffix.lower().lstrip(".") in ALLOWED_IMAGE_EXTENSIONS] if temp_dir else []
-        try:
-            post, created, warnings = process_markdown_content(
-                text, images, temp_dir, md_filename=preview_data.get("md_filename", ""), overrides=overrides,
-            )
-            messages.success(request, f"成功{'创建' if created else '更新'}项目：{post.title}")
-            for warning in warnings:
-                messages.warning(request, warning)
-        except Exception as exc:
-            messages.error(request, f"发布项目失败：{exc}")
-            return redirect("admin_project_upload_preview")
-        finally:
-            if staging_dir and Path(staging_dir).exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            request.session.pop("project_upload_preview", None)
-        return redirect("admin:posts_post_changelist")
-
-    preview_html, _ = render_markdown_with_toc(preview_data.get("content", "")[:3000])
-    from django.contrib import admin as django_admin
-    context = django_admin.site.each_context(request)
-    context.update({
-        "data": preview_data, "preview_html": preview_html,
-        "is_blank_mode": preview_data.get("mode") == "project_blank",
-        "title": "项目预览与编辑", "content_title": "项目预览与编辑",
-    })
-    return render(request, "admin/project_upload_preview.html", context)
-
-
-def admin_upload_blank(request):
-    """Skip step 1 — seed an empty preview session and jump straight to the editor."""
-    request.session["upload_preview"] = {
-        "title": "",
-        "slug": "",
-        "description": "",
-        "category": "engineering",
-        "tags": "",
-        "date": "",
-        "content": "",
-        "image_count": 0,
-        "staging_dir": "",
-        "md_filename": "",
-        "has_frontmatter": False,
-        "warnings": [],
-        "series_id": "",
-        "series_order": "",
-        "mode": "blank",
-    }
-    return redirect("admin_upload_preview")
-
-
-def admin_upload_preview(request):
-    """Step 2: Preview parsed content, let user edit, then publish."""
-    category_choices = Post.CATEGORY_CHOICES
-    preview_data = request.session.get("upload_preview")
-
-    if not preview_data:
-        messages.error(request, "没有待预览的内容，请先上传文件或新建空白文章")
-        return redirect("admin_upload")
-
-    if request.method == "POST":
-        overrides: dict[str, str] = {}
-        for field in ("title", "slug", "description", "category", "tags", "date"):
-            val = request.POST.get(field, "").strip()
-            if val:
-                overrides[field] = val
-        # Series fields are allowed to be empty (= no series)
-        overrides["series_id"] = request.POST.get("series_id", "").strip()
-        overrides["series_order"] = request.POST.get("series_order", "").strip()
-
-        content_override = request.POST.get("content", "").strip()
-
-        staging_dir = preview_data.get("staging_dir", "")
-        md_filename = preview_data.get("md_filename", "")
-        text = content_override or preview_data.get("content", "")
-
-        if not text.strip():
-            messages.error(request, "正文不能为空")
-            return redirect("admin_upload_preview")
-
-        images: list[Path] = []
-        temp_dir: Path | None = None
-        if staging_dir and Path(staging_dir).exists():
-            temp_dir = Path(staging_dir)
-            for f in temp_dir.rglob("*"):
-                if f.is_file() and f.suffix.lower().lstrip(".") in ALLOWED_IMAGE_EXTENSIONS:
-                    images.append(f)
-
-        try:
-            post, created, warnings = process_markdown_content(
-                text, images, temp_dir,
-                md_filename=md_filename,
-                overrides=overrides,
-            )
-            action = "创建" if created else "更新"
-            messages.success(request, f"成功{action}文章：{post.title}")
-            for w in warnings:
-                messages.warning(request, w)
-        except Exception as e:
-            messages.error(request, f"发布失败：{e}")
-            return redirect("admin_upload_preview")
-        finally:
-            if staging_dir and Path(staging_dir).exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            request.session.pop("upload_preview", None)
-
-        return redirect("admin:posts_post_changelist")
-
-    preview_html, _ = render_markdown_with_toc(preview_data.get("content", "")[:3000])
-
-    from django.contrib import admin as django_admin
-    context = django_admin.site.each_context(request)
-    context.update({
-        "data": preview_data,
-        "preview_html": preview_html,
-        "category_choices": category_choices,
-        "series_options": Series.objects.all().order_by("title"),
-        "is_blank_mode": preview_data.get("mode") == "blank",
-        "title": "预览与编辑",
-        "content_title": "预览与编辑",
-    })
-    return render(request, "admin/upload_preview.html", context)
-
-
 @require_POST
 def admin_preview_markdown(request):
-    """Render sanitized Markdown only for users with content add/change permission."""
+    """Render sanitized Markdown/HTML previews for content editors."""
     _require_any_permission(request, "posts.add_post", "posts.change_post", "posts.add_project", "posts.change_project")
     content = request.POST.get("content", "")
-    max_chars = int(getattr(settings, "MARKDOWN_PREVIEW_MAX_CHARS", 100_000))
-    if len(content) > max_chars:
+    markdown_max = int(getattr(settings, "MARKDOWN_PREVIEW_MAX_CHARS", 100_000))
+    mode = request.POST.get("mode", "markdown")
+    if mode == "html":
+        html_max = max(
+            markdown_max,
+            int(getattr(settings, "UPLOAD_MAX_FILE_SIZE", 10 * 1024 * 1024)) + 1_000_000,
+        )
+        if len(content) > html_max:
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "html": "",
+                    "error": f"HTML 内容过长，预览上限为 {html_max} 字符",
+                },
+                status=413,
+            )
+        try:
+            html = sanitize_project_html(content)
+        except Exception as exc:
+            return JsonResponse({"ok": False, "html": "", "error": str(exc)}, status=400)
+        return JsonResponse({"ok": True, "html": html, "error": None})
+
+    if len(content) > markdown_max:
         return JsonResponse(
             {
                 "ok": False,
                 "html": "",
-                "error": f"正文过长，预览上限为 {max_chars} 字符",
+                "error": f"正文过长，预览上限为 {markdown_max} 字符",
             },
             status=413,
         )
+    token = request.POST.get("editor_token", "")
+    key, draft = draft_for_preview_token(request, token)
     try:
+        if draft is not None:
+            content = rewrite_preview_markdown(content, key, draft)
         html, _ = render_markdown_with_toc(content)
-    except Exception as e:
-        return JsonResponse({"ok": False, "html": "", "error": str(e)}, status=400)
+    except Exception as exc:
+        return JsonResponse({"ok": False, "html": "", "error": str(exc)}, status=400)
     return JsonResponse({"ok": True, "html": html, "error": None})
 
 

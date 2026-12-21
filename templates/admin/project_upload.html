@@ -1,13 +1,31 @@
-{% extends "admin/base_site.html" %}
+﻿{% extends "admin/base_site.html" %}
 {% load static %}
 {% block title %}上传项目{% endblock %}
 {% block content_title %}{% endblock %}
-{% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261029-workbench"><script defer src="{% static 'admin/workflow.js' %}?v=20261029-workbench"></script>{% endblock %}
+{% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261221-gallery3"><script defer src="{% static 'admin/workflow.js' %}?v=20261221-gallery3"></script>{% endblock %}
 {% block content %}
 <div class="workflow-shell !max-w-5xl">
 	<header class="workflow-header"><div><p class="page-eyebrow">Project publishing</p><h1 class="workflow-title">创建项目</h1><p class="workflow-subtitle">选择安全 HTML ZIP，或使用结构化编辑器。两种方式都会先预览，再保存草稿或发布。</p></div><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">返回项目管理</a></header>
 	{% include "admin/_includes/steps.html" with current_step=1 %}
 	{% if has_draft %}<div class="workflow-warning">有一份尚未完成的项目预览。<a href="{% url 'admin_project_upload_preview' %}" class="font-medium underline">继续编辑</a>；成功导入新项目后才会替换它。</div>{% endif %}
+	{% if session_drafts %}
+	<section class="workflow-panel mt-4 p-4" aria-label="我的上传草稿">
+		<h2 class="workflow-panel-title mb-2">我的草稿（{{ session_drafts|length }}）</h2>
+		<ul class="space-y-2">
+		{% for draft in session_drafts %}
+			<li class="flex flex-wrap items-center justify-between gap-2">
+				<span><a href="{{ draft.url }}" class="font-medium underline">{{ draft.title|truncatechars:60 }}</a>{% if draft.is_current %} <span class="workflow-help">当前</span>{% endif %}</span>
+				<form method="post" class="inline-flex items-center gap-2">
+					{% csrf_token %}
+					<input type="hidden" name="action" value="delete_draft">
+					<input type="hidden" name="editor_token" value="{{ draft.token }}">
+					<button type="submit" class="workflow-button !min-h-8 !text-xs">删除草稿</button>
+				</form>
+			</li>
+		{% endfor %}
+		</ul>
+	</section>
+	{% endif %}
 	{% if error %}<div class="workflow-alert" role="alert">{{ error }}</div>{% endif %}
 
 	<div class="grid lg:grid-cols-2 gap-4 items-start">

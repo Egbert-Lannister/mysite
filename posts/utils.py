@@ -1,6 +1,6 @@
 import re
 import hashlib
-from html import unescape
+from html import escape, unescape
 
 
 def slugify_header(text: str, sep: str = '-') -> str:
@@ -153,6 +153,96 @@ def _restore_math(html: str, placeholders: list[tuple[str, str]]) -> str:
     return html
 
 
+_IMAGE_TABLE_RE = re.compile(r"<table>(.*?)</table>", re.IGNORECASE | re.DOTALL)
+_IMAGE_TABLE_CELL_RE = re.compile(r"<t[hd](?:\s[^>]*)?>(.*?)</t[hd]>", re.IGNORECASE | re.DOTALL)
+_IMAGE_ONLY_CELL_RE = re.compile(r"^\s*(?:<img\b[^>]*>\s*)+$", re.IGNORECASE | re.DOTALL)
+_EMPTY_IMAGE_TABLE_ROW_RE = re.compile(
+    r"<tr>\s*(?:<td>\s*</td>\s*)+</tr>\s*", re.IGNORECASE
+)
+
+# A gallery is stored as hidden HTML-comment fences around ordinary Markdown
+# images. Comments keep generic Markdown viewers from showing the fences, while
+# the image syntax keeps the existing upload/copy/rewrite pipeline working.
+_GALLERY_BLOCK_RE = re.compile(
+    r"(?ms)^[ \t]*<!--\s*atomic-gallery:start(?:\s+cols=(\d+))?\s*-->[ \t]*\r?\n"
+    r"(?P<body>.*?)"
+    r"^[ \t]*<!--\s*atomic-gallery:end\s*-->[ \t]*(?=\r?$)"
+)
+_GALLERY_ITEM_RE = re.compile(
+    r"^[ \t]*<!--\s*!\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)"
+    r"(?:\s*\{span=(\d+)\})?\s*-->[ \t]*$"
+)
+
+
+def _gallery_alt(raw: str) -> str:
+    """Unescape a Markdown alt/caption stored inside a gallery item."""
+    return re.sub(r"\\(.)", r"\1", raw or "")
+
+
+def _render_gallery_blocks(content: str) -> str:
+    """Turn hidden gallery fences into a neutral HTML gallery grid.
+
+    The editor writes ``atomic-gallery:start/end`` comment markers around
+    Markdown image lines. Atomic Editor renders the same data as a custom
+    gallery widget; the public/admin preview renders it as semantic ``div`` /
+    ``span`` cells (no table). The HTML is passed through the normal bleach
+    allow-list later, so class-only styling and escaped attributes are safe.
+    """
+    def replace_gallery(match):
+        cols = int(match.group(1) or 3)
+        cols = max(2, min(4, cols))
+        items = []
+        for line in match.group("body").splitlines():
+            if not line.strip():
+                continue
+            item = _GALLERY_ITEM_RE.match(line)
+            if item is None:
+                return match.group(0)
+            alt = _gallery_alt(item.group(1))
+            dest = item.group(2)
+            span = max(1, min(cols, int(item.group(3) or 1)))
+            items.append((alt, dest, span))
+        if not items:
+            return match.group(0)
+        parts = [f'<div class="atomic-gallery cols-{cols}">']
+        for alt, dest, span in items:
+            item_class = "atomic-gallery-item"
+            if span > 1:
+                item_class += f" span-{span}"
+            parts.append(
+                f'<span class="{item_class}">'
+                f'<img src="{escape(dest, quote=True)}" alt="{escape(alt, quote=True)}" loading="lazy">'
+            )
+            if alt:
+                parts.append(f'<span class="atomic-gallery-caption">{escape(alt)}</span>')
+            parts.append("</span>")
+        parts.append("</div>")
+        return "\n\n" + "".join(parts) + "\n\n"
+
+    return _GALLERY_BLOCK_RE.sub(replace_gallery, content)
+
+
+def _mark_image_tables(html: str) -> str:
+    """Mark tables whose only content is images as gallery grids.
+
+    Markdown tables are the portable representation of a multi-image grid:
+    every editor that can edit Markdown tables can produce one, and the public
+    renderer turns it into an equal-column gallery. Python-Markdown emits an
+    empty body row for a header-only table (used for two/three images); drop
+    those rows so the CSS grid has no phantom row.
+    """
+    def replace_table(match):
+        table = match.group(0)
+        cells = _IMAGE_TABLE_CELL_RE.findall(table)
+        meaningful = [cell for cell in cells if cell.strip()]
+        if not meaningful or not all(_IMAGE_ONLY_CELL_RE.match(cell) for cell in meaningful):
+            return table
+        table = table.replace("<table>", '<table class="image-grid-table">', 1)
+        return _EMPTY_IMAGE_TABLE_ROW_RE.sub("", table)
+
+    return _IMAGE_TABLE_RE.sub(replace_table, html)
+
+
 def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
     """
     Render markdown to HTML with syntax highlighting, TOC extraction,
@@ -163,6 +253,12 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
     from markdown.extensions.toc import TocExtension
     from markdown.extensions.codehilite import CodeHiliteExtension
     from markdown.extensions.fenced_code import FencedCodeExtension
+
+    # Custom image galleries are stored as hidden comment fences around normal
+    # Markdown image lines. Convert them to a neutral HTML grid before math /
+    # Markdown processing so neither the fences nor individual image paragraphs
+    # leak into the public DOM.
+    content = _render_gallery_blocks(content or "")
 
     # `` `$\Sigma$` `` → $\Sigma$ so math is not turned into <code> (KaTeX ignores code)
     content = _unwrap_math_wrapped_in_backticks_repeat(content)
@@ -229,6 +325,10 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
 
     # <code>$...$</code> from backtick-wrapped math KaTeX would skip
     html = _unwrap_code_tags_pure_math(html)
+    # Image-only tables are the portable 3x2/2x2 gallery representation. Add
+    # the gallery class only after sanitizing (bleach does not allow classes on
+    # table elements) and after math restoration.
+    html = _mark_image_tables(html)
     
     # Extract TOC
     toc_items = []

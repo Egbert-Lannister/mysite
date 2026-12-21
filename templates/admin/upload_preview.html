@@ -1,18 +1,20 @@
-{% extends "admin/base_site.html" %}
+﻿{% extends "admin/base_site.html" %}
 {% load static %}
 {% block title %}{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}{% endblock %}
 {% block content_title %}{% endblock %}
 {% block extrahead %}{{ block.super }}
-<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261029-workbench">
-<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261029-workbench"></script>
+<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261221-gallery3"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261221-atomic6">
+<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261221-gallery3"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261221-atomic6"></script>
+{{ atomic_editor_config|json_script:"atomic-editor-config" }}
 {% endblock %}
 {% block content %}
 <div class="workflow-shell">
-	<header class="workflow-header"><div><p class="page-eyebrow">Article editor</p><h1 class="workflow-title">{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}</h1><p class="workflow-subtitle">修改正文后约 900ms 自动同步预览，也可手动刷新。保存失败不会清空正文或已上传素材。</p></div><a href="{% url 'admin_upload' %}" class="workflow-button">返回上传页</a></header>
+	<header class="workflow-header"><div><p class="page-eyebrow">Article editor</p><h1 class="workflow-title">{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}</h1><p class="workflow-subtitle">可直接把图片拖入或粘贴到正文编辑器（也可点“插入图片”），正文约 900ms 自动同步预览；保存失败不会清空正文或已上传素材。</p></div><a href="{% url 'admin_upload' %}" class="workflow-button">返回上传页</a></header>
 	{% include "admin/_includes/steps.html" with current_step=2 %}
 	{% for warning in data.warnings %}<div class="workflow-warning">{{ warning }}</div>{% endfor %}
 	{% if data.image_count %}<p class="workflow-help mb-3">已在内容包中发现 {{ data.image_count }} 张正文图片。</p>{% endif %}
-	<form method="post" data-workflow-form>
+	<form method="post" data-workflow-form data-autosave-url="{% url 'admin_upload_autosave' %}" data-atomic-editor-form data-atomic-upload-url="{% url 'admin_upload_inline_image' %}">
 		{% csrf_token %}
 		<input type="hidden" name="editor_token" value="{{ data.editor_token }}">
 		{% if form.non_field_errors %}<div class="workflow-alert" role="alert">{% for error in form.non_field_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
@@ -35,7 +37,7 @@
 				</div>
 			</section>
 		</div>
-		<div class="workflow-actions"><a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">稍后继续（保留暂存）</a><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布文章</button></div></div>
+		<div class="workflow-actions"><a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布文章</button></div></div>
 	</form>
 </div>
 {% endblock %}

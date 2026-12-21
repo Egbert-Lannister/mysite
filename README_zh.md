@@ -112,7 +112,8 @@ mysite/
 │   ├── detail.html      # 文章页（TOC、Giscus）
 │   └── admin/           # 自定义后台模板
 ├── content/             # 示例 Markdown 文章
-├── media/               # 上传的图片
+├── media/               # 已发布内容的公开媒体
+├── private_media/       # 未发布草稿媒体（不公开托管）
 └── staticfiles/         # 收集的静态文件
 ```
 
@@ -185,3 +186,58 @@ python manage.py loadmd content --namespace personal-archive
 ```
 
 已有显式 slug 的导入方式保持不变；历史重复文章不会自动合并。系列阅读顺序优先使用后台设置的系列内排序，未设置序号的文章排在其后，按发布日期及主键稳定排序。
+
+### 后台上传、预览与暂存清理
+
+后台上传分为文章 Markdown/ZIP、项目 HTML ZIP、项目 Markdown/ZIP 三种模式，均先进入预览/编辑，再保存草稿或发布。HTML 项目 ZIP 只保留白名单内容；其 `data-title`、`data-description`、`data-group`、`data-section` 仅作为后台 `ProjectMedia` 元数据，公开页保持内联 HTML/figcaption 展示。Markdown/JPG/PNG 等上传会对图片做格式与内容校验，坏 ZIP 或非法 YAML 会返回可读错误而不会 500。
+
+尚未正式保存的上传草稿会自动持久化到数据库（`UploadDraft`），按当前登录账号隔离：上传 ZIP、打开空白编辑器或调整媒体/封面后会立即写入，编辑页中的字段修改约 1.6 秒防抖自动保存。退出登录、换浏览器或下次重新登录后，用同一账号进入“上传文章”/“上传项目”页，仍可在“我的草稿”列表中找回、继续编辑或删除。每个账号、每种类型最多保留 8 份草稿（`UPLOAD_MAX_SESSION_DRAFTS`）；超过时自动淘汰最久未更新的草稿并清理其暂存素材。
+
+上传中的图片、视频等素材仍暂存在系统临时目录的 `upload_*` / `project_*` 目录中（自动保存记录的是草稿内容、元数据、媒体清单与暂存路径）。成功保存/发布、显式删除草稿或超限淘汰会立即清理对应暂存目录。`cleanup_upload_staging` 保留为可选的手动运维命令，用于按 TTL（默认 72 小时）清理历史遗留或失控的临时目录；不会由 cron 或任何调度器自动执行，建议先 dry-run 确认：
+
+```bash
+python manage.py cleanup_upload_staging --dry-run
+python manage.py cleanup_upload_staging --ttl-hours 72
+```
+
+该命令不会由 cron 或任何调度器自动执行。可通过环境/设置调整 `UPLOAD_STAGING_TTL_HOURS`、`UPLOAD_MAX_SESSION_DRAFTS`、`UPLOAD_MAX_PROJECT_MEDIA`。
+
+### 后台 Markdown 编辑器（Atomic Editor）
+
+后台文章编辑页、结构化项目编辑页和标准后台的文章/项目修改页已接入 [Atomic Editor](https://github.com/kenforthewin/atomic-editor)（`0.6.2`，MIT）。它基于 CodeMirror 6，提供 Obsidian 风格的行内即时渲染；原始 Markdown 始终是唯一数据源。原有的服务端 Markdown + bleach 预览仍保留在编辑器旁/下方，作为发布效果的最终参照；自动保存通过同步隐藏 textarea 并派发 `input` 事件继续生效。
+
+图片上传方式：
+
+- 直接把 PNG/JPG/JPEG/GIF/WebP 拖入编辑器，或粘贴剪贴板图片，或点击编辑器工具栏的“插入图片”；
+- 上传草稿（文章/项目上传预览）中的图片写入该草稿的临时暂存目录 `inline/<uuid>/...`，加入草稿 `assets`，编辑器插入相对路径 Markdown；保存/发布时沿用现有流程迁移到草稿私有媒体或公开媒体；
+- 标准后台里编辑已存在的文章/项目时，图片立即写入媒体库：已发布内容走公开 `media/posts|projects/<slug>/inline/...`；未发布草稿走 `drafts/...` 私有存储，发布时由现有草稿媒体迁移逻辑改回公开 URL。
+
+上传接口要求 staff 登录、对应内容类型的修改/新增权限和 CSRF；上传预览接口还会校验草稿归属。只接受图片扩展名且通过 Pillow 校验的文件，大小受 `UPLOAD_MAX_FILE_SIZE`（默认 10MB）限制，前端一次最多处理 20 张。**一次拖入/选择 2 张及以上图片时会自动生成独立的 Gallery 图库块（不再是表格）**：按顺序排成 2 列（2 张、4 张）、3 列（3 张及 5 张以上；6 张即 3×2），超过一行的图片按同样列数换行；单张图片仍是普通 Markdown 图片块。
+
+Atomic 编辑器内的 Gallery 块支持：拖动左上角手柄排序；拖动右下角手柄调整图片跨列宽度（1 列到当前列数，持久化为 `{span=N}`）；图片下方说明文字可直接编辑（写入 Markdown alt）；右上角 `×` 移除；工具栏选择 2/3/4 列；把新图片直接拖到图库上可追加。公开渲染会转换为语义化 `div/span`（不生成 `table`），同样显示为无边框、等宽 16:10、`object-fit: contain` 的 Notion 式网格，并显示 caption；以前保存的纯图片表格仍按 `.image-grid-table` 兼容渲染，混有文字的普通表格不受影响。
+
+图库存储为隐藏注释围栏加普通 Markdown 图片行，例如 `<!-- atomic-gallery:start cols=3 -->`、`<!-- ![说明](url) {span=2} -->`、`<!-- atomic-gallery:end -->`；这样仍复用现有的图片上传、复制/重写、草稿私有媒体与发布迁移流程。编辑器内的缩放是“跨列宽度”，没有任意像素级自由缩放、绝对定位或对齐按钮；如果要有自由画布式排版，需要另做布局模型。
+
+前端源码在 `frontend/atomic-editor/`，构建产物已提交在 `static/admin/atomic-editor/`，运行时不需要 Node。修改前端后重新构建：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run build:editor
+```
+
+构建需要 Node.js 20+ 和 pnpm；若 JavaScript 加载失败，原 textarea 会保留并继续可用。
+
+### 草稿媒体保密
+
+保存草稿（文章、结构化项目、HTML 项目）时，正文内联图片/视频、`ProjectMedia` 文件与项目封面都不会写入公开的 `MEDIA_ROOT`，而是存入 `private_media/`（默认与 `MEDIA_ROOT` 同级，可用 `PRIVATE_MEDIA_ROOT` 覆盖），存储名带 `drafts/` 前缀。草稿内容中的媒体 URL 指向仅 staff 可用的 `/admin/draft-media/...` 受保护视图：需要有效 staff 账号，并具备对应内容类型的 `view`/`change` 权限；匿名用户与普通账号无法读取，且这些文件不存在于 `/media/...`。
+
+发布时会把该草稿的媒体迁移回公开 `MEDIA_ROOT` 路径，并把 Markdown/HTML 中的 URL、项目封面和 `ProjectMedia` 数据库文件名改回 `/media/...`。覆盖以下入口：上传流程的发布按钮、标准后台将草稿改为已发布、`make_published` 批量动作。标准后台新建草稿时上传的媒体/封面，以及给已有草稿新增的媒体也保持私有。已发布内容通过后台编辑页或 `make_unpublished` 撤回为草稿时，其自有媒体会移回私有存储；若某个内联公开文件仍被其他已发布文章引用，则保留公开以避免破坏其他文章。
+
+本次修改前已存在的未发布草稿，可执行一次迁移命令（在后台重新保存该草稿也会触发同样的私有化）：
+
+```bash
+python manage.py privatize_draft_media --dry-run
+python manage.py privatize_draft_media
+```
+
+部署注意：只应把 `MEDIA_ROOT` 映射到 `/media/`；不要把 `private_media/` 配置为公开静态目录。`/admin/draft-media/...` 是预览草稿媒体的唯一受支持方式。

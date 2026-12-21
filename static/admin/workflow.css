@@ -671,6 +671,87 @@ a.workflow-panel:hover {
 .workflow-panel-header { border-radius: 12px 12px 0 0; }
 .workflow-actions { box-shadow: 0 6px 24px rgb(20 45 34 / .08); background: var(--admin-surface); }
 .dark .workflow-actions { background: var(--admin-surface); }
+.markdown-preview table.image-grid-table {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: .6rem;
+  margin: 0;
+  font-size: .9rem;
+}
+.markdown-preview table.image-grid-table th,
+.markdown-preview table.image-grid-table td {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-weight: inherit;
+  text-align: center;
+  vertical-align: middle;
+}
+.markdown-preview table.image-grid-table img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  border: 1px solid var(--admin-border-strong, var(--color-base-300));
+  border-radius: .5rem;
+  background: var(--admin-surface, var(--color-base-50));
+}
+.markdown-preview .table-scroll.image-grid-wrap {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.markdown-preview .atomic-gallery,
+.article-content .atomic-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .6rem;
+  align-items: start;
+  margin: 1rem 0;
+}
+.markdown-preview .atomic-gallery.cols-3,
+.article-content .atomic-gallery.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.markdown-preview .atomic-gallery.cols-4,
+.article-content .atomic-gallery.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.markdown-preview .atomic-gallery-item,
+.article-content .atomic-gallery-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.markdown-preview .atomic-gallery-item.span-2,
+.article-content .atomic-gallery-item.span-2 { grid-column: span 2; }
+.markdown-preview .atomic-gallery-item.span-3,
+.article-content .atomic-gallery-item.span-3 { grid-column: span 3; }
+.markdown-preview .atomic-gallery-item.span-4,
+.article-content .atomic-gallery-item.span-4 { grid-column: span 4; }
+.markdown-preview .atomic-gallery-item img,
+.article-content .atomic-gallery-item img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  margin: 0;
+  border: 1px solid var(--admin-border-strong, var(--color-base-300));
+  border-radius: .5rem;
+  background: var(--admin-surface, var(--color-base-50));
+}
+.markdown-preview .atomic-gallery-caption,
+.article-content .atomic-gallery-caption {
+  display: block;
+  margin-top: .35rem;
+  color: var(--admin-text-secondary, var(--color-base-500));
+  font-size: .75rem;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 639px) {
   .workflow-header { flex-wrap: wrap; }
   .workflow-panel-body { padding: 1rem; }

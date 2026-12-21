@@ -58,10 +58,13 @@
 
     document.querySelectorAll(".article-content table").forEach((table) => {
       if (table.parentElement?.classList.contains("table-scroll")) return;
+      const isGallery = table.classList.contains("image-grid-table");
       const wrapper = document.createElement("div");
-      wrapper.className = "table-scroll";
-      wrapper.setAttribute("tabindex", "0");
-      wrapper.setAttribute("aria-label", t("Scrollable table"));
+      wrapper.className = `table-scroll${isGallery ? " image-grid-wrap" : ""}`;
+      if (!isGallery) {
+        wrapper.setAttribute("tabindex", "0");
+        wrapper.setAttribute("aria-label", t("Scrollable table"));
+      }
       table.parentNode.insertBefore(wrapper, table);
       wrapper.appendChild(table);
     });

@@ -8,9 +8,14 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator, URLValidator
 from django.db import models
+from django.db import transaction
+from django.db.models.signals import post_delete, post_save, pre_save
+from django.dispatch import receiver
 from django.utils.text import slugify
 from taggit.managers import TaggableManager
 from PIL import Image
+
+from .storage import DRAFT_PREFIX
 
 
 def generate_unique_slug(title: str, instance_pk: int | None = None) -> str:
@@ -19,10 +24,13 @@ def generate_unique_slug(title: str, instance_pk: int | None = None) -> str:
     if not base_slug:
         base_slug = uuid.uuid4().hex[:8]
 
+    max_length = Post._meta.get_field("slug").max_length or 50
+    base_slug = base_slug[:max_length].rstrip("-") or uuid.uuid4().hex[:8]
     slug = base_slug
     counter = 1
     while Post.objects.filter(slug=slug).exclude(pk=instance_pk).exists():
-        slug = f"{base_slug}-{counter}"
+        suffix = f"-{counter}"
+        slug = f"{base_slug[: max_length - len(suffix)].rstrip('-')}{suffix}"
         counter += 1
     return slug
 
@@ -33,10 +41,13 @@ def generate_series_slug(title: str, instance_pk: int | None = None) -> str:
     if not base_slug:
         base_slug = uuid.uuid4().hex[:8]
 
+    max_length = Series._meta.get_field("slug").max_length or 50
+    base_slug = base_slug[:max_length].rstrip("-") or uuid.uuid4().hex[:8]
     slug = base_slug
     counter = 1
     while Series.objects.filter(slug=slug).exclude(pk=instance_pk).exists():
-        slug = f"{base_slug}-{counter}"
+        suffix = f"-{counter}"
+        slug = f"{base_slug[: max_length - len(suffix)].rstrip('-')}{suffix}"
         counter += 1
     return slug
 
@@ -52,14 +63,18 @@ def series_cover_upload_path(instance: "Series", filename: str) -> str:
 
 
 def project_cover_upload_path(instance: "Post", filename: str) -> str:
-    """Upload path: media/project_covers/<slug>/<filename>."""
-    return f"project_covers/{instance.slug or 'tmp'}/{Path(filename).name}"
+    """Upload path: public project_covers/, or drafts/project_covers/ for drafts."""
+    prefix = "" if getattr(instance, "published", True) else DRAFT_PREFIX
+    return f"{prefix}project_covers/{instance.slug or 'tmp'}/{Path(filename).name}"
 
 
 def project_media_upload_path(instance: "ProjectMedia", filename: str) -> str:
     """Keep every uploaded asset below its owning project's media directory."""
     slug = instance.project.slug if instance.project_id else "unassigned"
-    return f"projects/{slug}/{uuid.uuid4().hex[:10]}-{Path(filename).name}"
+    project = instance.project if instance.project_id else None
+    is_draft = bool(project is not None and not project.published)
+    prefix = DRAFT_PREFIX if is_draft else ""
+    return f"{prefix}projects/{slug}/{uuid.uuid4().hex[:10]}-{Path(filename).name}"
 
 
 validate_http_url = URLValidator(
@@ -452,3 +467,132 @@ class ProjectMedia(models.Model):
                 errors["file"] = "图片或视频超过允许大小。"
         if errors:
             raise ValidationError(errors)
+
+
+# ---------------------------------------------------------------------------
+# Uploaded file lifecycle
+# ---------------------------------------------------------------------------
+def _delete_unreferenced_file(model, field_name, storage, name):
+    """Delete *name* after commit unless another row still references it."""
+    if not name:
+        return
+
+    def cleanup():
+        if not model._default_manager.filter(**{field_name: name}).exists():
+            storage.delete(name)
+
+    transaction.on_commit(cleanup)
+
+
+@receiver(pre_save, sender=ProjectMedia)
+def _remember_old_project_media_file(sender, instance, **kwargs):
+    if not instance.pk:
+        instance._old_file_name = ""
+        return
+    previous = (
+        sender._default_manager.filter(pk=instance.pk)
+        .values_list("file", flat=True)
+        .first()
+        or ""
+    )
+    current = instance.file.name if instance.file else ""
+    instance._old_file_name = previous if previous and previous != current else ""
+
+
+@receiver(post_save, sender=ProjectMedia)
+def _delete_replaced_project_media_file(sender, instance, **kwargs):
+    old_name = getattr(instance, "_old_file_name", "")
+    if old_name:
+        _delete_unreferenced_file(sender, "file", instance.file.storage, old_name)
+
+
+@receiver(post_delete, sender=ProjectMedia)
+def _delete_deleted_project_media_file(sender, instance, **kwargs):
+    if instance.file:
+        _delete_unreferenced_file(sender, "file", instance.file.storage, instance.file.name)
+
+
+@receiver(pre_save, sender=Post)
+@receiver(pre_save, sender=Project)
+def _remember_old_project_cover(sender, instance, **kwargs):
+    if not instance.pk:
+        instance._old_project_cover_name = ""
+        return
+    previous = (
+        sender._default_manager.filter(pk=instance.pk)
+        .values_list("project_cover", flat=True)
+        .first()
+        or ""
+    )
+    current = instance.project_cover.name if instance.project_cover else ""
+    instance._old_project_cover_name = previous if previous and previous != current else ""
+
+
+@receiver(post_save, sender=Post)
+@receiver(post_save, sender=Project)
+def _delete_replaced_project_cover(sender, instance, **kwargs):
+    old_name = getattr(instance, "_old_project_cover_name", "")
+    if old_name:
+        _delete_unreferenced_file(sender, "project_cover", instance.project_cover.storage, old_name)
+
+
+@receiver(post_delete, sender=Post)
+@receiver(post_delete, sender=Project)
+def _delete_deleted_project_cover(sender, instance, **kwargs):
+    if instance.project_cover:
+        _delete_unreferenced_file(sender, "project_cover", instance.project_cover.storage, instance.project_cover.name)
+
+
+class UploadDraft(models.Model):
+    """Persisted, owner-scoped work-in-progress from the admin upload workflow.
+
+    ``data`` mirrors the legacy session draft payload (including ``staging_dir``
+    and ``editor_token``) so uploads survive logout/new browsers and can still
+    be previewed, autosaved, and published later.
+    """
+
+    KIND_ARTICLE = "article"
+    KIND_PROJECT = "project"
+    KIND_CHOICES = (
+        (KIND_ARTICLE, "文章草稿"),
+        (KIND_PROJECT, "项目草稿"),
+    )
+
+    token = models.CharField("草稿令牌", max_length=64, unique=True)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="upload_drafts",
+        verbose_name="所有者",
+    )
+    kind = models.CharField("草稿类型", max_length=16, choices=KIND_CHOICES)
+    title = models.CharField("标题", max_length=255, blank=True, default="")
+    data = models.JSONField("草稿数据", default=dict)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-id"]
+        verbose_name = "上传草稿"
+        verbose_name_plural = "上传草稿"
+        indexes = [
+            models.Index(
+                fields=["owner", "kind", "-updated_at"],
+                name="uploaddraft_owner_kind_idx",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.get_kind_display()} · {self.title or self.token[:8]}"
+
+
+@receiver(post_delete, sender=UploadDraft)
+def _delete_upload_draft_staging(sender, instance, **kwargs):
+    """Remove the staging directory when a persisted draft row is deleted."""
+    data = instance.data if isinstance(instance.data, dict) else {}
+    staging = data.get("staging_dir", "")
+    if staging:
+        # Lazy import avoids a models <-> admin_uploads import cycle.
+        from .admin_uploads import _remove_staging_dir
+
+        _remove_staging_dir(staging)
