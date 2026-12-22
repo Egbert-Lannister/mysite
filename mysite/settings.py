@@ -195,9 +195,9 @@ UNFOLD = {
     ],
     "SITE_LOGO": None,
     "SITE_FAVICONS": [
-        {"rel": "icon", "type": "image/svg+xml", "href": lambda request: static("images/favicon.svg") + "?v=20261029-folio"},
-        {"rel": "icon", "type": "image/png", "sizes": "32x32", "href": lambda request: static("images/favicon-32.png") + "?v=20261029-folio"},
-        {"rel": "apple-touch-icon", "type": "image/png", "sizes": "180x180", "href": lambda request: static("images/apple-touch-icon.png") + "?v=20261029-folio"},
+        {"rel": "icon", "type": "image/svg+xml", "href": lambda request: static("images/favicon.svg") + "?v=20261222-egbert"},
+        {"rel": "icon", "type": "image/png", "sizes": "32x32", "href": lambda request: static("images/favicon-32.png") + "?v=20261222-egbert"},
+        {"rel": "apple-touch-icon", "type": "image/png", "sizes": "180x180", "href": lambda request: static("images/apple-touch-icon.png") + "?v=20261222-egbert"},
     ],
     "SITE_SYMBOL": "article",
     "STYLES": [

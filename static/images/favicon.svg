@@ -1,8 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
-  <title id="title">TechBlog — Open Folio</title>
-  <desc id="desc">Two open pages and a point of light: knowledge unfolding toward discovery.</desc>
-  <rect width="64" height="64" rx="15" fill="#172E28"/>
-  <polygon points="14,21 28,29 28,49 14,41" fill="#F5F0E5"/>
-  <polygon points="35,24 49,16 49,41 35,49" fill="#D5E8DD"/>
-  <circle cx="49" cy="9" r="3.5" fill="#70D5AF"/>
+  <title id="title">Egbert's Blog — Obsidian E Monogram</title>
+  <desc id="desc">Obsidian squircle with a machined titanium geometric E frame and a floating electric-indigo light bar.</desc>
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191A28"/>
+      <stop offset="55%" stop-color="#0E0F17"/>
+      <stop offset="100%" stop-color="#08080C"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="16" cy="10" r="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCE2FF" stop-opacity="0.54"/>
+      <stop offset="50%" stop-color="#A5B4FC" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="titanium" x1="14" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E4F0"/>
+    </linearGradient>
+    <linearGradient id="core" x1="26.2" y1="32" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="55%" stop-color="#A5B4FC"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <rect width="64" height="64" rx="15" fill="url(#sheen)"/>
+  <rect x="0.8" y="0.8" width="62.4" height="62.4" rx="14.2" fill="none" stroke="url(#rim)" stroke-width="1.6"/>
+  <path d="M18.7 14H44.8A3.7 3.7 0 0 1 44.8 21.4H24A2 2 0 0 0 22 23.4V40.6A2 2 0 0 0 24 42.6H44.8A3.7 3.7 0 0 1 44.8 50H18.7A4.2 4.2 0 0 1 14.5 45.8V18.2A4.2 4.2 0 0 1 18.7 14Z" fill="url(#titanium)"/>
+  <rect x="26.2" y="28.3" width="19.8" height="7.4" rx="3.7" fill="url(#core)"/>
 </svg>
