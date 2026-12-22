@@ -2,7 +2,7 @@
 {% load static %}
 {% block title %}上传项目{% endblock %}
 {% block content_title %}{% endblock %}
-{% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261221-gallery3"><script defer src="{% static 'admin/workflow.js' %}?v=20261221-gallery3"></script>{% endblock %}
+{% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear1"><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear1"></script>{% endblock %}
 {% block content %}
 <div class="workflow-shell !max-w-5xl">
 	<header class="workflow-header"><div><p class="page-eyebrow">Project publishing</p><h1 class="workflow-title">创建项目</h1><p class="workflow-subtitle">选择安全 HTML ZIP，或使用结构化编辑器。两种方式都会先预览，再保存草稿或发布。</p></div><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">返回项目管理</a></header>
@@ -14,7 +14,7 @@
 		<ul class="space-y-2">
 		{% for draft in session_drafts %}
 			<li class="flex flex-wrap items-center justify-between gap-2">
-				<span><a href="{{ draft.url }}" class="font-medium underline">{{ draft.title|truncatechars:60 }}</a>{% if draft.is_current %} <span class="workflow-help">当前</span>{% endif %}</span>
+				<span><a href="{{ draft.url }}" class="font-medium underline">{{ draft.title|truncatechars:60 }}</a>{% if draft.is_current %} <span class="workflow-help">当前</span>{% endif %}{% if draft.updated_at %} <span class="workflow-help">· {{ draft.updated_at|date:"Y-m-d H:i" }}</span>{% endif %}</span>
 				<form method="post" class="inline-flex items-center gap-2">
 					{% csrf_token %}
 					<input type="hidden" name="action" value="delete_draft">

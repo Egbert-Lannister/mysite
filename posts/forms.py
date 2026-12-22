@@ -4,9 +4,9 @@ from pathlib import Path
 
 from django import forms
 from django.conf import settings
-from PIL import Image
 
 from .models import Post, Project, ProjectMedia, Series
+from .services import validate_uploaded_image
 
 
 ADMIN_CONTROL_CLASS = (
@@ -168,8 +168,11 @@ class ProjectEditorForm(BaseContentEditorForm):
 
     def clean_project_cover(self):
         cover = self.cleaned_data.get("project_cover")
-        if cover and cover.size > int(getattr(settings, "UPLOAD_MAX_FILE_SIZE", 10 * 1024 * 1024)):
-            raise forms.ValidationError("封面图片不能超过 10MB。")
+        if cover:
+            try:
+                validate_uploaded_image(cover)
+            except ValueError as exc:
+                raise forms.ValidationError(str(exc)) from exc
         return cover
 
     def clean_new_media_files(self):
@@ -183,17 +186,15 @@ class ProjectEditorForm(BaseContentEditorForm):
             if extension not in image_extensions | video_extensions:
                 raise forms.ValidationError(f"{upload.name}：仅支持 PNG/JPEG/GIF/WebP/MP4/WebM。")
             is_video = extension in video_extensions
-            limit = int(getattr(settings, "UPLOAD_MAX_VIDEO_SIZE" if is_video else "UPLOAD_MAX_FILE_SIZE", 50 * 1024 * 1024 if is_video else 10 * 1024 * 1024))
-            if upload.size > limit:
-                raise forms.ValidationError(f"{upload.name}：超过单文件大小限制。")
-            if not is_video:
+            if is_video:
+                limit = int(getattr(settings, "UPLOAD_MAX_VIDEO_SIZE", 50 * 1024 * 1024))
+                if upload.size > limit:
+                    raise forms.ValidationError(f"{upload.name}：超过单文件大小限制。")
+            else:
                 try:
-                    upload.seek(0)
-                    with Image.open(upload) as image:
-                        image.verify()
-                    upload.seek(0)
-                except Exception as exc:
-                    raise forms.ValidationError(f"{upload.name}：不是有效的图片文件。") from exc
+                    validate_uploaded_image(upload)
+                except ValueError as exc:
+                    raise forms.ValidationError(f"{upload.name}：{exc}") from exc
         return files
 
 
@@ -241,10 +242,7 @@ class ProjectMediaModelForm(forms.ModelForm):
         upload = cleaned.get("file")
         if cleaned.get("kind") == ProjectMedia.KIND_IMAGE and hasattr(upload, "content_type"):
             try:
-                upload.seek(0)
-                with Image.open(upload) as image:
-                    image.verify()
-                upload.seek(0)
-            except Exception:
-                self.add_error("file", "不是有效的图片文件。")
+                validate_uploaded_image(upload)
+            except ValueError as exc:
+                self.add_error("file", str(exc))
         return cleaned

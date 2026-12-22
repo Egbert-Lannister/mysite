@@ -202,28 +202,28 @@ UNFOLD = {
     "SITE_SYMBOL": "article",
     "STYLES": [
         # Refresh the local icon subset even when Unfold's default URL is cached.
-        lambda request: static("unfold/fonts/material-symbols/styles.css") + "?v=20261029-icons",
+        lambda request: static("unfold/fonts/material-symbols/styles.css") + "?v=20261222-icons3",
         lambda request: static("css/chinese-font.css"),
-        lambda request: static("admin/theme.css") + "?v=20261029-workbench",
+        lambda request: static("admin/theme.css") + "?v=20261222-linear3",
     ],
     "DASHBOARD_CALLBACK": "mysite.admin_config.dashboard_callback",
-    "BORDER_RADIUS": "10px",
+    "BORDER_RADIUS": "8px",
     "SHOW_HISTORY": True,
     "SHOW_VIEW_ON_SITE": True,
     "ENVIRONMENT": "mysite.admin_config.environment_callback",
     "COLORS": {
-        # Quiet neutral surfaces with a teal accent shared by the content workbench.
+        # Crisp Zinc neutrals paired with a precision Indigo accent (Linear / Vercel aesthetic).
         "base": {
-            "50": "246 248 247", "100": "239 243 241", "200": "223 231 227",
-            "300": "192 206 198", "400": "137 157 147", "500": "100 119 109",
-            "600": "76 94 85", "700": "53 69 61", "800": "36 48 42",
-            "900": "24 34 29", "950": "16 24 20",
+            "50": "250 250 250", "100": "244 244 245", "200": "228 228 231",
+            "300": "212 212 216", "400": "161 161 170", "500": "113 113 122",
+            "600": "82 82 91", "700": "63 63 70", "800": "39 39 42",
+            "900": "24 24 27", "950": "9 9 11",
         },
         "primary": {
-            "50": "240 253 250", "100": "204 251 241", "200": "153 246 228",
-            "300": "94 234 212", "400": "45 212 191", "500": "20 184 166",
-            "600": "15 118 110", "700": "17 94 89", "800": "19 78 74",
-            "900": "19 59 56", "950": "8 40 38",
+            "50": "238 242 255", "100": "224 231 255", "200": "199 210 254",
+            "300": "165 180 252", "400": "129 140 248", "500": "99 102 241",
+            "600": "79 70 229", "700": "67 56 202", "800": "55 48 163",
+            "900": "49 46 129", "950": "30 27 75",
         },
     },
     "SIDEBAR": {

@@ -16,7 +16,7 @@
     root.classList.toggle("dark", isDark);
     root.style.colorScheme = isDark ? "dark" : "light";
     const themeColor = document.getElementById("theme-color-meta");
-    if (themeColor) themeColor.content = isDark ? "#101312" : "#f7f8f6";
+    if (themeColor) themeColor.content = isDark ? "#09090b" : "#fafafa";
     if (persist) {
       try { localStorage.setItem("theme", isDark ? "dark" : "light"); } catch (_) { /* storage may be unavailable */ }
     }

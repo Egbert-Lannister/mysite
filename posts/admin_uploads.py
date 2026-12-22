@@ -48,6 +48,7 @@ from .services import (
     rewrite_image_paths,
     rewrite_markdown_fields,
     rewrite_markdown_media_urls,
+    validate_uploaded_image,
 )
 from .storage import media_storage
 from .utils import render_markdown_with_toc
@@ -880,7 +881,29 @@ def _draft_asset_allowed_paths(data):
         for item in data.get(collection) or []:
             if isinstance(item, dict) and item.get("path"):
                 allowed.add(item["path"])
+    cover = data.get("project_cover")
+    if isinstance(cover, dict) and cover.get("path"):
+        allowed.add(cover["path"])
     return allowed
+
+
+def _normalize_draft_asset_urls(text, key, token):
+    """Rewrite a draft's own preview asset URLs back to staging-relative paths.
+
+    Protects against cross-editor copy/paste (e.g. copying an inline image from
+    Overview into Method) where the destination editor does not hold the source
+    preview_url -> path mapping.
+    """
+    value = str(text or "")
+    if not value or not token:
+        return value
+    route = _ARTICLE_ASSET_ROUTE if key == ARTICLE_SESSION_KEY else _PROJECT_ASSET_ROUTE
+    marker = "__ASSET_MARKER__"
+    prefix = reverse(route, kwargs={"token": token, "asset_path": marker}).split(marker, 1)[0]
+    if prefix not in value:
+        return value
+    pattern = re.compile(re.escape(prefix) + r'([^\s"\'<>()]+)')
+    return pattern.sub(lambda match: match.group(1), value)
 
 
 def _serve_draft_asset(request, key, token, asset_path):
@@ -918,8 +941,8 @@ def admin_project_upload_asset(request, token, asset_path):
     return _serve_draft_asset(request, PROJECT_SESSION_KEY, token, asset_path)
 
 
-def _write_upload(data, upload, folder):
-    staging = _staging_dir(data, create=True, project=True)
+def _write_upload(data, upload, folder, *, project=True):
+    staging = _staging_dir(data, create=True, project=project)
     directory = staging / folder / uuid.uuid4().hex
     directory.mkdir(parents=True, exist_ok=True)
     filename = Path(upload.name).name
@@ -942,45 +965,17 @@ def _inline_image_alt(original_name):
     return (stem or "图片")[:120]
 
 
-def _safe_inline_image_name(original_name):
+def _safe_inline_image_name(original_name, extension=""):
     """Collision-free enough display filename; the uuid folder is the real key."""
     path = Path(str(original_name or ""))
-    extension = path.suffix.lower().lstrip(".")
+    resolved_ext = path.suffix.lower().lstrip(".") or str(extension or "").lower().lstrip(".")
     stem = slugify(path.stem)[:60].strip("-") or "image"
-    return f"{stem}.{extension}" if extension else stem
+    return f"{stem}.{resolved_ext}" if resolved_ext else stem
 
 
 def _validate_inline_image_upload(upload):
     """Validate a drag/paste image before it is written into a draft or media."""
-    if upload is None:
-        raise ValueError("请选择要上传的图片。")
-    extension = Path(str(upload.name or "")).suffix.lower().lstrip(".")
-    if extension not in ALLOWED_IMAGE_EXTENSIONS:
-        raise ValueError(f"不支持的图片格式: .{extension or '未知'}")
-    max_size = int(getattr(settings, "UPLOAD_MAX_FILE_SIZE", 10 * 1024 * 1024))
-    if getattr(upload, "size", 0) and upload.size > max_size:
-        raise ValueError(f"图片文件过大，最大允许 {max(1, max_size // (1024 * 1024))} MB")
-    expected_formats = {
-        "png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "gif": "GIF", "webp": "WEBP",
-    }
-    try:
-        upload.seek(0)
-        with Image.open(upload) as image:
-            actual = (image.format or "").upper()
-            expected = expected_formats.get(extension)
-            if expected and actual != expected:
-                raise ValueError("图片扩展名与文件内容不一致。")
-            image.verify()
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError("不是有效的图片文件。") from exc
-    finally:
-        try:
-            upload.seek(0)
-        except Exception:
-            pass
-    return extension
+    return validate_uploaded_image(upload, allow_content_type_extension=True)
 
 
 def _inline_image_json(relative, original_name):
@@ -1006,13 +1001,19 @@ def _draft_inline_image_upload(request, key):
         )
     upload = request.FILES.get("image")
     try:
-        _validate_inline_image_upload(upload)
+        extension = _validate_inline_image_upload(upload)
         original_name = Path(str(upload.name or "")).name
-        upload.name = _safe_inline_image_name(original_name)
-        relative, filename = _write_upload(data, upload, "inline")
+        upload.name = _safe_inline_image_name(original_name, extension)
+        relative, filename = _write_upload(
+            data, upload, "inline", project=(key == PROJECT_SESSION_KEY),
+        )
         data.setdefault("assets", []).append({
             "path": relative, "filename": filename, "kind": "image",
         })
+        data["image_count"] = sum(
+            1 for asset in data.get("assets", [])
+            if isinstance(asset, dict) and asset.get("kind") == "image"
+        )
         request.session.modified = True
         if not _persist_upload_draft(request, key, data, touch=True):
             try:
@@ -1036,7 +1037,39 @@ def _draft_inline_image_upload(request, key):
     return JsonResponse(payload)
 
 
-def _media_item(relative_path, filename, kind, *, section=None, group="", include=True, order=0):
+def _staged_media_metadata(data, relative_path, kind):
+    """Read width, height, and file_size for a staged asset when available."""
+    meta = {"width": 0, "height": 0, "file_size": 0}
+    try:
+        path = _asset_path(data, relative_path)
+    except (KeyError, ValueError, OSError):
+        return meta
+    try:
+        meta["file_size"] = int(path.stat().st_size)
+    except OSError:
+        pass
+    if kind == "image":
+        try:
+            with Image.open(path) as image:
+                meta["width"], meta["height"] = (int(v) for v in image.size)
+        except Exception:
+            pass
+    return meta
+
+
+def _media_item(
+    relative_path,
+    filename,
+    kind,
+    *,
+    section=None,
+    group="",
+    include=True,
+    order=0,
+    width=0,
+    height=0,
+    file_size=0,
+):
     return {
         "id": uuid.uuid4().hex,
         "path": relative_path,
@@ -1048,6 +1081,9 @@ def _media_item(relative_path, filename, kind, *, section=None, group="", includ
         "group_name": group,
         "order": order,
         "include": include,
+        "width": int(width or 0),
+        "height": int(height or 0),
+        "file_size": int(file_size or 0),
         "errors": [],
     }
 
@@ -1056,9 +1092,10 @@ def _package_media(data):
     items = []
     for index, asset in enumerate(data.get("assets", []), 1):
         kind = asset["kind"]
+        meta = _staged_media_metadata(data, asset["path"], kind)
         items.append(_media_item(
             asset["path"], asset["filename"], kind,
-            include=kind == "video", order=index,
+            include=kind == "video", order=index, **meta,
         ))
     return items
 
@@ -1289,7 +1326,13 @@ def _stage_new_media(data, uploads, section, group):
             relative, filename = _write_upload(data, upload, "project_media")
             extension = Path(filename).suffix.lower().lstrip(".")
             kind = "video" if extension in ALLOWED_VIDEO_EXTENSIONS else "image"
-            item = _media_item(relative, filename, kind, section=section or None, group=group, order=len(data["project_media"]) + len(new_items) + 1)
+            meta = _staged_media_metadata(data, relative, kind)
+            item = _media_item(
+                relative, filename, kind,
+                section=section or None, group=group,
+                order=len(data["project_media"]) + len(new_items) + 1,
+                **meta,
+            )
             data["project_media"].append(item)
             new_items.append(item)
     except Exception:
@@ -1321,10 +1364,39 @@ def _persist_media(data, item, post, storage_names):
 
 def _render_project_editor(request, data, form, *, status=200):
     context = _base_context(request, "HTML 项目预览" if data.get("mode") == "project_html" else "项目预览与编辑")
+    token = str(data.get("editor_token") or "")
+    media_items = []
+    for item in data.get("project_media", []):
+        entry = dict(item)
+        if not entry.get("file_size") or (entry.get("kind") == "image" and not entry.get("width")):
+            meta = _staged_media_metadata(data, entry.get("path", ""), entry.get("kind", "image"))
+            if meta["file_size"]:
+                entry["file_size"] = meta["file_size"]
+            if meta["width"] and meta["height"]:
+                entry["width"] = meta["width"]
+                entry["height"] = meta["height"]
+        if token and entry.get("path"):
+            try:
+                _asset_path(data, entry["path"])
+                entry["preview_url"] = _asset_preview_url(PROJECT_SESSION_KEY, token, entry["path"])
+            except (KeyError, ValueError, OSError):
+                entry["preview_url"] = ""
+        else:
+            entry["preview_url"] = ""
+        media_items.append(entry)
+    cover_preview_url = ""
+    cover_data = data.get("project_cover")
+    if token and isinstance(cover_data, dict) and cover_data.get("path"):
+        try:
+            _asset_path(data, cover_data["path"])
+            cover_preview_url = _asset_preview_url(PROJECT_SESSION_KEY, token, cover_data["path"])
+        except (KeyError, ValueError, OSError):
+            cover_preview_url = ""
     context.update({
         "data": data,
         "form": form,
-        "media_items": data.get("project_media", []),
+        "media_items": media_items,
+        "cover_preview_url": cover_preview_url,
         "is_blank_mode": data.get("mode") == "project_blank",
         "status_choices": Post.PROJECT_STATUS_CHOICES,
     })
@@ -1441,18 +1513,23 @@ def admin_upload_preview(request):
     if request.method == "POST":
         form = ArticleEditorForm(request.POST)
         _sync_fields(data, fields, request)
+        token = str(data.get("editor_token") or "")
+        data["content"] = _normalize_draft_asset_urls(data.get("content", ""), ARTICLE_SESSION_KEY, token)
         data["series"] = request.POST.get("series", "")
         action = request.POST.get("action", "draft")
         if action not in {"draft", "publish"}:
             form.add_error(None, "保存操作无效。")
         if form.is_valid() and not form.errors:
             overrides = dict(form.cleaned_data)
+            overrides["content"] = _normalize_draft_asset_urls(
+                overrides.get("content", ""), ARTICLE_SESSION_KEY, token,
+            )
             overrides["published"] = action == "publish"
             overrides["series_id"] = ""  # Explicit series object below takes precedence.
             try:
                 staging = _staging_dir(data)
                 post, created, warnings = process_markdown_content(
-                    form.cleaned_data["content"], _content_images(data), staging,
+                    overrides["content"], _content_images(data), staging,
                     md_filename=data.get("md_filename", ""),
                     md_path=data.get("md_rel_path", ""),
                     overrides=overrides,
@@ -1626,6 +1703,9 @@ def admin_project_upload_preview(request):
     if request.method == "POST":
         form = ProjectEditorForm(request.POST, request.FILES)
         _sync_fields(data, fields, request)
+        token = str(data.get("editor_token") or "")
+        for md_field in ("content", "project_method", "project_experiments", "project_conclusion"):
+            data[md_field] = _normalize_draft_asset_urls(data.get(md_field, ""), PROJECT_SESSION_KEY, token)
         _sync_media(data, request)
         _sync_project_series(data, request)
         action = request.POST.get("action", "draft")
@@ -1642,7 +1722,19 @@ def admin_project_upload_preview(request):
 
         if action.startswith("remove_media:"):
             media_id = action.split(":", 1)[1]
+            removed = [item for item in data["project_media"] if item["id"] == media_id]
             data["project_media"] = [item for item in data["project_media"] if item["id"] != media_id]
+            still_referenced = {item.get("path") for item in data.get("project_media", [])}
+            still_referenced.update(item.get("path") for item in data.get("assets", []))
+            if isinstance(data.get("project_cover"), dict) and data["project_cover"].get("path"):
+                still_referenced.add(data["project_cover"]["path"])
+            for item in removed:
+                path = item.get("path")
+                if path and path not in still_referenced:
+                    try:
+                        _asset_path(data, path).unlink(missing_ok=True)
+                    except (KeyError, ValueError, OSError):
+                        pass
             request.session.modified = True
             return _draft_redirect("admin_project_upload_preview", data)
         if action.startswith("cover_media:"):
@@ -1704,6 +1796,10 @@ def admin_project_upload_preview(request):
                             ).exists():
                                 raise ContentProcessError("该系列内排序已被使用", "series_order")
                         overrides = dict(form.cleaned_data)
+                        for md_field in ("content", "project_method", "project_experiments", "project_conclusion"):
+                            overrides[md_field] = _normalize_draft_asset_urls(
+                                overrides.get(md_field, ""), PROJECT_SESSION_KEY, token,
+                            )
                         overrides.update({
                             "category": "projects",
                             "project_content_mode": "structured",
@@ -1712,7 +1808,7 @@ def admin_project_upload_preview(request):
                             "series_order": series_order,
                         })
                         post, created, warnings = process_markdown_content(
-                            form.cleaned_data["content"], images, staging,
+                            overrides["content"], images, staging,
                             md_filename=data.get("md_filename", ""),
                             md_path=md_path,
                             overrides=overrides,
@@ -1830,6 +1926,7 @@ def admin_upload_autosave(request):
     fields = _AUTOSAVE_ARTICLE_FIELDS
     full = _autosave_full_form(request, fields)
     _autosave_sync_fields(data, fields, request, full=full)
+    data["content"] = _normalize_draft_asset_urls(data.get("content", ""), ARTICLE_SESSION_KEY, token)
     if "series" in request.POST:
         data["series"] = request.POST.get("series", "")
     if not _persist_upload_draft(request, ARTICLE_SESSION_KEY, data, touch=True):
@@ -1855,6 +1952,8 @@ def admin_project_upload_autosave(request):
         fields = _AUTOSAVE_STRUCTURED_FIELDS
         full = _autosave_full_form(request, fields)
         _autosave_sync_fields(data, fields, request, full=full)
+        for md_field in ("content", "project_method", "project_experiments", "project_conclusion"):
+            data[md_field] = _normalize_draft_asset_urls(data.get(md_field, ""), PROJECT_SESSION_KEY, token)
         _autosave_sync_media(data, request, full=full)
         _sync_project_series(data, request)
     if not _persist_upload_draft(request, PROJECT_SESSION_KEY, data, touch=True):
@@ -1899,9 +1998,9 @@ def admin_post_inline_image(request):
     _require(request, required_permission)
     upload = request.FILES.get("image")
     try:
-        _validate_inline_image_upload(upload)
+        extension = _validate_inline_image_upload(upload)
         original_name = Path(str(upload.name or "")).name
-        upload.name = _safe_inline_image_name(original_name)
+        upload.name = _safe_inline_image_name(original_name, extension)
         folder = "projects" if post.category == "projects" else "posts"
         slug = post.slug or f"post-{post.pk}"
         prefix = "" if post.published else "drafts/"

@@ -39,70 +39,119 @@ document.addEventListener('DOMContentLoaded', function () {
 	const fileInput = document.getElementById('id_cover_image');
 	if (!fileInput) return;
 
+	const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+	const MAX_BYTES = 10 * 1024 * 1024;
 	const wrapper = fileInput.closest('.flex.flex-col') || fileInput.parentElement;
-	const csrf = document.querySelector('[name=csrfmiddlewaretoken]')?.value || '';
-	const uploadUrl = '{% url "admin_upload_cover_image" %}';
+	const clearCheckbox = document.getElementById('cover_image-clear_id');
+	let activeObjectUrl = null;
 
-	// Create paste zone
 	const zone = document.createElement('div');
 	zone.className = 'cover-paste-zone';
 	zone.setAttribute('tabindex', '0');
-	zone.innerHTML = '<p>将图片粘贴 (Ctrl+V) 或拖拽到此处上传</p>';
+	zone.setAttribute('role', 'button');
+	zone.setAttribute('aria-label', '粘贴、拖拽或点击选择系列封面图片');
+	zone.innerHTML = '<p>将图片粘贴 (Ctrl+V)、拖拽到此处，或点击选择封面文件（PNG/JPEG/GIF/WebP，最大 10MB）</p>';
 	wrapper.appendChild(zone);
 
 	const status = document.createElement('div');
 	status.className = 'cover-upload-status';
+	status.setAttribute('aria-live', 'polite');
 	wrapper.appendChild(status);
 
-	function showPreview(src) {
+	function setStatus(message, color) {
+		status.textContent = message;
+		status.style.color = color || '';
+	}
+
+	function showPreview(src, isObjectUrl) {
+		if (activeObjectUrl && activeObjectUrl !== src) {
+			URL.revokeObjectURL(activeObjectUrl);
+			activeObjectUrl = null;
+		}
+		if (isObjectUrl) activeObjectUrl = src;
 		let img = zone.querySelector('.preview-img');
 		if (!img) {
 			img = document.createElement('img');
 			img.className = 'preview-img';
+			img.alt = '封面预览';
 			zone.appendChild(img);
 		}
 		img.src = src;
 	}
 
-	async function uploadBlob(blob, filename) {
-		status.textContent = '上传中…';
-		status.style.color = '';
-		const fd = new FormData();
-		fd.append('image', blob, filename || 'pasted.png');
-		fd.append('csrfmiddlewaretoken', csrf);
+	function normalizeImageFile(file) {
+		const mime = String(file.type || '').toLowerCase();
+		const extByMime = {
+			'image/png': 'png',
+			'image/jpeg': 'jpg',
+			'image/gif': 'gif',
+			'image/webp': 'webp',
+		};
+		const hasExt = /\.[a-z0-9]+$/i.test(file.name || '');
+		const ext = extByMime[mime] || 'png';
+		const name = hasExt ? file.name : ('pasted_cover.' + ext);
+		if (file instanceof File && file.name === name) return file;
+		return new File([file], name, { type: mime || 'image/png' });
+	}
+
+	function assignImageToFileInput(rawFile) {
+		if (!rawFile) return;
+		const mime = String(rawFile.type || '').toLowerCase();
+		const extOk = /\.(png|jpe?g|gif|webp)$/i.test(rawFile.name || '');
+		if ((mime && !ALLOWED_TYPES.has(mime)) && !extOk) {
+			setStatus('仅支持 PNG、JPEG、GIF、WebP 格式图片。', '#dc2626');
+			return;
+		}
+		if (rawFile.size > MAX_BYTES) {
+			setStatus('封面图片不能超过 10MB。', '#dc2626');
+			return;
+		}
+		const file = normalizeImageFile(rawFile);
 		try {
-			const r = await fetch(uploadUrl, {
-				method: 'POST',
-				body: fd,
-				credentials: 'same-origin',
-			});
-			const data = await r.json();
-			if (!data.ok) throw new Error(data.error || 'upload failed');
-			status.textContent = '上传成功';
-			status.style.color = 'green';
-			showPreview(data.url);
-			/*
-			 * ImageField's ClearableFileInput doesn't support setting a URL
-			 * programmatically. We replace the widget with a hidden field so
-			 * the form recognizes the server-side path. This is safe because
-			 * the file already lives in MEDIA_ROOT after the upload.
-			 */
-		} catch (e) {
-			status.textContent = '上传失败: ' + e.message;
-			status.style.color = 'red';
+			const transfer = new DataTransfer();
+			transfer.items.add(file);
+			fileInput.files = transfer.files;
+			if (clearCheckbox) clearCheckbox.checked = false;
+			fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+			showPreview(URL.createObjectURL(file), true);
+			const kb = Math.max(1, Math.round(file.size / 1024));
+			const sizeLabel = kb >= 1024 ? (kb / 1024).toFixed(2) + ' MB' : kb + ' KB';
+			setStatus('已选中封面：' + file.name + '（' + sizeLabel + '），点击下方「保存」后生效。', '#15803d');
+		} catch (_) {
+			setStatus('当前浏览器不支持自动填充文件框，请直接点击上方文件选择器上传。', '#dc2626');
 		}
 	}
 
-	// Paste handler
+	zone.addEventListener('click', function () {
+		fileInput.click();
+	});
+
+	zone.addEventListener('keydown', function (e) {
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			fileInput.click();
+		}
+	});
+
+	fileInput.addEventListener('change', function () {
+		const selected = fileInput.files && fileInput.files[0];
+		if (!selected) return;
+		if (clearCheckbox) clearCheckbox.checked = false;
+		showPreview(URL.createObjectURL(selected), true);
+		const kb = Math.max(1, Math.round(selected.size / 1024));
+		const sizeLabel = kb >= 1024 ? (kb / 1024).toFixed(2) + ' MB' : kb + ' KB';
+		setStatus('已选中封面：' + selected.name + '（' + sizeLabel + '），点击下方「保存」后生效。', '#15803d');
+	});
+
+	// Paste handler (when paste zone or anywhere outside text inputs is focused)
 	zone.addEventListener('paste', function (e) {
 		const items = e.clipboardData?.items;
 		if (!items) return;
 		for (const item of items) {
-			if (item.type.startsWith('image/')) {
+			if (item.type && item.type.startsWith('image/')) {
 				e.preventDefault();
 				const blob = item.getAsFile();
-				showPreview(URL.createObjectURL(blob));
-				uploadBlob(blob, 'pasted_cover.' + (item.type.split('/')[1] || 'png'));
+				assignImageToFileInput(blob);
 				return;
 			}
 		}
@@ -110,23 +159,28 @@ document.addEventListener('DOMContentLoaded', function () {
 
 	// Drag-and-drop
 	['dragenter', 'dragover'].forEach(ev =>
-		zone.addEventListener(ev, function (e) { e.preventDefault(); zone.classList.add('drag-over'); })
+		zone.addEventListener(ev, function (e) {
+			e.preventDefault();
+			e.stopPropagation();
+			zone.classList.add('drag-over');
+		})
 	);
 	['dragleave', 'drop'].forEach(ev =>
-		zone.addEventListener(ev, function (e) { e.preventDefault(); zone.classList.remove('drag-over'); })
+		zone.addEventListener(ev, function (e) {
+			e.preventDefault();
+			e.stopPropagation();
+			zone.classList.remove('drag-over');
+		})
 	);
 	zone.addEventListener('drop', function (e) {
 		const file = e.dataTransfer?.files?.[0];
-		if (file && file.type.startsWith('image/')) {
-			showPreview(URL.createObjectURL(file));
-			uploadBlob(file, file.name);
-		}
+		if (file) assignImageToFileInput(file);
 	});
 
 	// Show current cover if exists
 	const currentUrl = wrapper.querySelector('a[href*="series_covers"]');
 	if (currentUrl) {
-		showPreview(currentUrl.href);
+		showPreview(currentUrl.href, false);
 	}
 });
 </script>

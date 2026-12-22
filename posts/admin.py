@@ -284,7 +284,7 @@ class PostAdmin(ModelAdmin):
         route = "posts:project_detail" if obj.category == "projects" else "posts:post_detail"
         url = reverse(route, args=[obj.slug])
         return format_html(
-            '<a href="{}" target="_blank" rel="noopener" style="color: #2563eb;">查看 →</a>', url
+            '<a href="{}" target="_blank" rel="noopener" class="text-primary-600 dark:text-primary-400 font-medium hover:underline">查看 →</a>', url
         )
 
     def add_view(self, request, form_url="", extra_context=None):

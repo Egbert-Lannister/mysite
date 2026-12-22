@@ -3,14 +3,14 @@
 {% block title %}{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}{% endblock %}
 {% block content_title %}{% endblock %}
 {% block extrahead %}{{ block.super }}
-<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261221-gallery3"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261221-atomic6">
-<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261221-gallery3"></script>
-<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261221-atomic6"></script>
+<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear1"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic8">
+<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear1"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic8"></script>
 {{ atomic_editor_config|json_script:"atomic-editor-config" }}
 {% endblock %}
 {% block content %}
 <div class="workflow-shell">
-	<header class="workflow-header"><div><p class="page-eyebrow">Article editor</p><h1 class="workflow-title">{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}</h1><p class="workflow-subtitle">可直接把图片拖入或粘贴到正文编辑器（也可点“插入图片”），正文约 900ms 自动同步预览；保存失败不会清空正文或已上传素材。</p></div><a href="{% url 'admin_upload' %}" class="workflow-button">返回上传页</a></header>
+	<header class="workflow-header"><div><p class="page-eyebrow">Article editor</p><h1 class="workflow-title">{% if is_blank_mode %}新建文章{% else %}文章预览与编辑{% endif %}</h1><p class="workflow-subtitle">可直接把图片拖入或粘贴到正文编辑器（也可点“插入图片”），正文约 900ms 自动同步预览；点击“标签页全屏”可在当前浏览器标签页内沉浸写作。</p></div><a href="{% url 'admin_upload' %}" class="workflow-button">返回上传页</a></header>
 	{% include "admin/_includes/steps.html" with current_step=2 %}
 	{% for warning in data.warnings %}<div class="workflow-warning">{{ warning }}</div>{% endfor %}
 	{% if data.image_count %}<p class="workflow-help mb-3">已在内容包中发现 {{ data.image_count }} 张正文图片。</p>{% endif %}
@@ -18,25 +18,46 @@
 		{% csrf_token %}
 		<input type="hidden" name="editor_token" value="{{ data.editor_token }}">
 		{% if form.non_field_errors %}<div class="workflow-alert" role="alert">{% for error in form.non_field_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
-		<div class="grid xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-4 items-start">
-			<div>
-				<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">基本信息</h2></header><div class="workflow-panel-body">
-					{% include "admin/_includes/field.html" with field=form.title %}{% include "admin/_includes/field.html" with field=form.slug %}{% include "admin/_includes/field.html" with field=form.description %}
-					<button id="generate-summary" type="button" class="workflow-button !min-h-8 !text-xs mb-1">生成摘要建议</button><span id="summary-status" class="workflow-help inline ml-2" aria-live="polite"></span>
-					<div class="grid sm:grid-cols-2 gap-3 mt-4"><div data-datetime-wrap>{% include "admin/_includes/field.html" with field=form.date %}</div>{% include "admin/_includes/field.html" with field=form.category %}</div>
-				</div></section>
-				<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">标签与系列</h2></header><div class="workflow-panel-body">
-					{% include "admin/_includes/field.html" with field=form.tags %}<button id="generate-tags" type="button" class="workflow-button !min-h-8 !text-xs mb-1">生成标签建议</button><span id="tags-status" class="workflow-help inline ml-2" aria-live="polite"></span>
-					<div class="grid sm:grid-cols-2 gap-3 mt-4">{% include "admin/_includes/field.html" with field=form.series %}{% include "admin/_includes/field.html" with field=form.series_order %}</div>
-				</div></section>
-			</div>
-			<section class="workflow-panel" data-preview-root data-preview-url="{% url 'admin_post_preview_markdown' %}" data-tags-url="{% url 'admin_post_generate_tags' %}" data-summary-url="{% url 'admin_post_generate_summary' %}" data-max-chars="100000">
-				<header class="workflow-panel-header flex items-center justify-between gap-3"><div><h2 class="workflow-panel-title">正文与预览</h2><p class="workflow-panel-description">服务端净化 Markdown；代码、表格与公式按前台规则处理。</p></div><button id="preview-refresh" type="button" class="workflow-button !min-h-8">刷新预览</button></header>
-				<div class="workflow-panel-body"><div class="workflow-field"><label for="id_content" class="workflow-label">Markdown 正文 *</label>{{ form.content }}{% for error in form.content.errors %}<p class="workflow-error">{{ error }}</p>{% endfor %}</div>
-					<div class="flex items-center justify-between gap-3 mt-5 mb-2"><h3 class="workflow-panel-title">内容预览</h3><span id="preview-status" class="workflow-help" aria-live="polite">编辑后自动同步</span></div><div id="markdown-preview" class="markdown-preview" aria-label="Markdown 内容预览">{{ preview_html|safe }}</div>
-				</div>
-			</section>
+		<div class="grid xl:grid-cols-2 gap-4 items-start">
+			<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">基本信息</h2></header><div class="workflow-panel-body">
+				{% include "admin/_includes/field.html" with field=form.title %}{% include "admin/_includes/field.html" with field=form.slug %}{% include "admin/_includes/field.html" with field=form.description %}
+				<button id="generate-summary" type="button" class="workflow-button !min-h-8 !text-xs mb-1">生成摘要建议</button><span id="summary-status" class="workflow-help inline ml-2" aria-live="polite"></span>
+				<div class="grid sm:grid-cols-2 gap-3 mt-4"><div data-datetime-wrap>{% include "admin/_includes/field.html" with field=form.date %}</div>{% include "admin/_includes/field.html" with field=form.category %}</div>
+			</div></section>
+			<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">标签与系列</h2></header><div class="workflow-panel-body">
+				{% include "admin/_includes/field.html" with field=form.tags %}<button id="generate-tags" type="button" class="workflow-button !min-h-8 !text-xs mb-1">生成标签建议</button><span id="tags-status" class="workflow-help inline ml-2" aria-live="polite"></span>
+				<div class="grid sm:grid-cols-2 gap-3 mt-4">{% include "admin/_includes/field.html" with field=form.series %}{% include "admin/_includes/field.html" with field=form.series_order %}</div>
+			</div></section>
 		</div>
+		<section class="workflow-panel" data-preview-root data-tab-fullscreen-scope data-fs-layout="split" data-preview-url="{% url 'admin_post_preview_markdown' %}" data-tags-url="{% url 'admin_post_generate_tags' %}" data-summary-url="{% url 'admin_post_generate_summary' %}" data-max-chars="100000">
+			<header class="workflow-panel-header flex flex-wrap items-center justify-between gap-3">
+				<div><h2 class="workflow-panel-title">正文与预览</h2><p class="workflow-panel-description">服务端净化 Markdown；代码、表格、图库与公式按前台规则处理。</p></div>
+				<div class="workflow-panel-actions">
+					<span class="tab-fs-autosave-mirror" data-autosave-mirror aria-live="polite"></span>
+					<div class="tab-fs-modes" role="group" aria-label="编辑与预览视图">
+						<button type="button" class="tab-fs-mode-btn is-active" data-fs-mode="split" aria-pressed="true">分屏</button>
+						<button type="button" class="tab-fs-mode-btn" data-fs-mode="editor" aria-pressed="false">仅编辑</button>
+						<button type="button" class="tab-fs-mode-btn" data-fs-mode="preview" aria-pressed="false">仅预览</button>
+					</div>
+					<button id="preview-refresh" type="button" class="workflow-button !min-h-8 !text-xs">刷新预览</button>
+					<button type="button" class="workflow-button !min-h-8 !text-xs" data-tab-fullscreen-toggle data-enter-label="标签页全屏" data-exit-label="退出全屏 (Esc)" aria-pressed="false" title="在浏览器标签页内全屏编辑（Alt+Shift+F / Esc 退出）">标签页全屏</button>
+				</div>
+			</header>
+			<div class="workflow-panel-body">
+				<div class="workflow-editor-grid">
+					<div class="workflow-field" data-fs-editor-pane>
+						<label for="id_content" class="workflow-label">Markdown 正文 <span class="workflow-required" aria-hidden="true">*</span></label>
+						{{ form.content }}
+						{% if form.content.help_text %}<p class="workflow-help">{{ form.content.help_text }}</p>{% endif %}
+						{% for error in form.content.errors %}<p class="workflow-error" role="alert">{{ error }}</p>{% endfor %}
+					</div>
+					<div class="min-w-0" data-fs-preview-pane>
+						<div class="flex items-center justify-between gap-3 mb-2"><h3 class="workflow-panel-title">实时预览</h3><span id="preview-status" class="workflow-help" aria-live="polite">编辑后自动同步</span></div>
+						<div id="markdown-preview" class="markdown-preview" aria-label="Markdown 内容预览">{{ preview_html|safe }}</div>
+					</div>
+				</div>
+			</div>
+		</section>
 		<div class="workflow-actions"><a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布文章</button></div></div>
 	</form>
 </div>

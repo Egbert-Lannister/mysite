@@ -26,7 +26,7 @@
 		</header>
 
 		{% if series_context %}
-		<section class="series-panel mb-9 py-4 px-4 sm:px-5 border border-ink-200 dark:border-white/10 rounded-md bg-white dark:bg-white/[0.025]" aria-label="{% translate "Article series" %}">
+		<section class="series-panel mb-9 py-4 px-4 sm:px-5 border border-ink-200 dark:border-white/10 rounded-xl bg-white dark:bg-white/[0.025]" aria-label="{% translate "Article series" %}">
 			<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
 				<div class="min-w-0"><p class="text-[11px] text-ink-500 dark:text-ink-400 mb-1">{% translate "Part of the series ·" %} {{ series_context.current_index }} / {{ series_context.total }}</p><a href="{% url 'posts:series_detail' series_context.series.slug %}" class="font-medium text-sm text-accent-600 dark:text-accent-400 hover:underline [overflow-wrap:anywhere]">{{ series_context.series.title }}</a></div>
 				<button id="toggle-series-toc" type="button" class="ui-button !min-h-9 self-start sm:self-auto" aria-expanded="false" aria-controls="series-toc">{% translate "Series contents" %}</button>

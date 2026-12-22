@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+import uuid
 from pathlib import Path
 
 from django.conf import settings
@@ -17,9 +18,9 @@ from .html_import import sanitize_project_html
 from .models import Post, ProjectMedia, Series
 from .project_layout import build_media_sections, layout_media_group
 from .services import (
-    ALLOWED_IMAGE_EXTENSIONS,
     generate_summary,
     generate_tags,
+    validate_uploaded_image,
 )
 from .storage import get_private_media_root
 from .utils import render_markdown_with_toc
@@ -424,24 +425,17 @@ def upload_cover_image(request):
     if not image:
         return JsonResponse({"ok": False, "error": "No image provided"}, status=400)
 
-    ext = Path(image.name).suffix.lower().lstrip(".")
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        return JsonResponse({"ok": False, "error": f"不支持的图片格式: .{ext}"}, status=400)
-
-    if image.size > int(getattr(settings, "UPLOAD_MAX_FILE_SIZE", 10 * 1024 * 1024)):
-        return JsonResponse({"ok": False, "error": "图片文件过大"}, status=400)
-
     try:
-        from PIL import Image
-        image.seek(0)
-        with Image.open(image) as uploaded_image:
-            uploaded_image.verify()
-        image.seek(0)
-    except Exception:
-        return JsonResponse({"ok": False, "error": "不是有效的图片文件"}, status=400)
+        extension = validate_uploaded_image(image, allow_content_type_extension=True)
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
 
     from django.core.files.storage import default_storage
-    safe_name = Path(image.name).name
-    path = default_storage.save(f"series_covers/uploads/{safe_name}", image)
+    from django.utils.text import slugify
+
+    raw_path = Path(str(image.name or ""))
+    stem = slugify(raw_path.stem)[:60].strip("-") or "cover"
+    safe_name = f"{stem}.{extension}"
+    path = default_storage.save(f"series_covers/uploads/{uuid.uuid4().hex}/{safe_name}", image)
     url = default_storage.url(path)
-    return JsonResponse({"ok": True, "url": url})
+    return JsonResponse({"ok": True, "url": url, "path": path})

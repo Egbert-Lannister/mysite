@@ -5,7 +5,7 @@ import { ATOMIC_CODE_LANGUAGES } from "@atomic-editor/editor/code-languages";
 import { EditorView } from "@codemirror/view";
 import "@atomic-editor/editor/styles.css";
 import "./atomic-editor.css";
-import { atomicGallery } from "./gallery-extension";
+import { atomicGallery, mergePayloadsWithStandaloneImage } from "./gallery-extension";
 
 const TARGET_NAMES = [
   "content",
@@ -15,7 +15,10 @@ const TARGET_NAMES = [
 ];
 const CODE_LANGUAGES = ATOMIC_CODE_LANGUAGES;
 const EDITOR_EXTENSIONS = [atomicGallery()];
-const IMAGE_EXTENSION_RE = /\.(apng|avif|gif|jpe?g|png|webp)$/i;
+const IMAGE_EXTENSION_RE = /\.(gif|jpe?g|png|webp)$/i;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_HINT_TEXT = "可拖入/粘贴图片；按住已上传图片拖到另一张左/右侧即可并排同一行";
+const sharedUrlToPath = new Map();
 
 function readEditorConfig() {
   const script = document.getElementById("atomic-editor-config");
@@ -116,15 +119,15 @@ function MountedAtomicEditor({
   const fileInputRef = useRef(null);
   const statusTimerRef = useRef(null);
   const draggingRef = useRef(false);
-  const urlToPathRef = useRef(
-    new Map(
-      Object.entries(urlToPath || {}).sort((a, b) => b[0].length - a[0].length),
-    ),
-  );
+  useMemo(() => {
+    for (const [url, path] of Object.entries(urlToPath || {})) {
+      if (url && path) sharedUrlToPath.set(url, path);
+    }
+  }, [urlToPath]);
   const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState({
     tone: "info",
-    text: "可拖入或粘贴图片（多张自动并排），或点击“插入图片”",
+    text: DEFAULT_HINT_TEXT,
   });
   const prefersDark = usePrefersDark();
   const initialMarkdown = useMemo(
@@ -174,7 +177,7 @@ function MountedAtomicEditor({
       ? setTimeout(() => {
           setStatus({
             tone: "info",
-            text: "可拖入或粘贴图片（多张自动并排），或点击“插入图片”",
+            text: DEFAULT_HINT_TEXT,
           });
         }, clearAfter)
       : null;
@@ -196,7 +199,10 @@ function MountedAtomicEditor({
       // The editor displays protected preview URLs for draft assets, while
       // the form/autosave payload must keep raw staging-relative paths.
       let raw = markdown;
-      for (const [url, path] of urlToPathRef.current.entries()) {
+      const entries = Array.from(sharedUrlToPath.entries()).sort(
+        (a, b) => b[0].length - a[0].length,
+      );
+      for (const [url, path] of entries) {
         if (url && raw.includes(url)) raw = raw.split(url).join(path);
       }
       if (ta.value === raw) return;
@@ -254,8 +260,14 @@ function MountedAtomicEditor({
     [getView, textareaId],
   );
 
+  const clearExternalDropTargets = useCallback(() => {
+    shellRef.current
+      ?.querySelectorAll(".is-drop-left, .is-drop-right")
+      .forEach((el) => el.classList.remove("is-drop-left", "is-drop-right"));
+  }, []);
+
   const uploadFiles = useCallback(
-    async (files, at = null, galleryTarget = null) => {
+    async (files, at = null, dropPlacement = null) => {
       const candidates = Array.from(files || []).filter(isImageFile);
       if (!candidates.length) return false;
       if (!uploadUrl) {
@@ -266,12 +278,45 @@ function MountedAtomicEditor({
         setStatusMessage("一次最多拖入 20 张图片，请分批上传。", "error", 8000);
         return true;
       }
-      setStatusMessage(`正在上传 ${candidates.length} 张图片…`, "pending");
+      const oversized = candidates.find((file) => file.size > MAX_IMAGE_BYTES);
+      if (oversized) {
+        setStatusMessage(`图片「${oversized.name || "剪贴板图片"}」超过 10MB 大小限制。`, "error", 8000);
+        return true;
+      }
       const uploaded = [];
+      const applyUploaded = (items) => {
+        if (!items.length) return;
+        if (dropPlacement?.kind === "gallery" && dropPlacement.galleryTarget?.isConnected) {
+          dropPlacement.galleryTarget.dispatchEvent(
+            new CustomEvent("atomic-gallery-append", {
+              detail: {
+                items,
+                side: dropPlacement.side || "right",
+                cardIndex: dropPlacement.cardIndex,
+              },
+            }),
+          );
+          return;
+        }
+        if (dropPlacement?.kind === "standalone" && dropPlacement.imageWrap?.isConnected) {
+          const view = getView();
+          if (view && mergePayloadsWithStandaloneImage(view, dropPlacement.imageWrap, items, dropPlacement.side)) {
+            return;
+          }
+        }
+        insertMarkdown(items, at);
+      };
       try {
-        for (const file of candidates) {
+        for (let idx = 0; idx < candidates.length; idx += 1) {
+          const file = candidates[idx];
+          setStatusMessage(
+            candidates.length > 1
+              ? `正在上传 ${idx + 1}/${candidates.length} 张图片…`
+              : "正在上传图片…",
+            "pending",
+          );
           const form = new FormData();
-          form.append("image", file, file.name);
+          form.append("image", file, file.name || "pasted.png");
           if (postId) form.append("post_id", postId);
           if (editorToken) form.append("editor_token", editorToken);
           const response = await fetch(uploadUrl, {
@@ -295,40 +340,28 @@ function MountedAtomicEditor({
             );
           }
           if (payload.preview_url && payload.path) {
-            urlToPathRef.current.set(payload.preview_url, payload.path);
+            sharedUrlToPath.set(payload.preview_url, payload.path);
           }
           uploaded.push(payload);
         }
-        if (galleryTarget && galleryTarget.isConnected) {
-          galleryTarget.dispatchEvent(
-            new CustomEvent("atomic-gallery-append", { detail: { items: uploaded } }),
-          );
-        } else {
-          insertMarkdown(uploaded, at);
-        }
+        applyUploaded(uploaded);
         setStatusMessage(
-          uploaded.length > 1
-            ? `已创建 ${uploaded.length} 张图片的图库，记得保存草稿`
-            : "已插入 1 张图片，记得保存草稿",
+          uploaded.length > 1 || dropPlacement
+            ? "已并排插入图片；可随时按住图片左右拖动调整布局"
+            : "已插入 1 张图片；按住图片拖到另一张左/右侧可并排同一行",
           "ok",
-          5000,
+          6000,
         );
       } catch (error) {
         if (uploaded.length) {
-          if (galleryTarget && galleryTarget.isConnected) {
-            galleryTarget.dispatchEvent(
-              new CustomEvent("atomic-gallery-append", { detail: { items: uploaded } }),
-            );
-          } else {
-            insertMarkdown(uploaded, at);
-          }
+          applyUploaded(uploaded);
         }
         const suffix = uploaded.length ? `（已插入 ${uploaded.length} 张）` : "";
         setStatusMessage(`图片上传失败：${error.message || error}${suffix}`, "error", 10000);
       }
       return true;
     },
-    [editorToken, insertMarkdown, postId, setStatusMessage, uploadUrl],
+    [editorToken, getView, insertMarkdown, postId, setStatusMessage, uploadUrl],
   );
 
   const dragHasFiles = (event) => {
@@ -353,7 +386,20 @@ function MountedAtomicEditor({
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
-    if (!draggingRef.current) {
+    clearExternalDropTargets();
+    const hit = event.target instanceof Element ? event.target : null;
+    const hitCard = hit?.closest(".cm-atomic-gallery-card");
+    const hitStandalone = !hitCard ? hit?.closest(".cm-atomic-image") : null;
+    const targetEl = hitCard || hitStandalone;
+    if (targetEl) {
+      const rect = targetEl.getBoundingClientRect();
+      const side = event.clientX < rect.left + rect.width / 2 ? "left" : "right";
+      targetEl.classList.add(side === "left" ? "is-drop-left" : "is-drop-right");
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        setDragging(false);
+      }
+    } else if (!draggingRef.current) {
       draggingRef.current = true;
       setDragging(true);
     }
@@ -363,6 +409,7 @@ function MountedAtomicEditor({
     if (!dragHasFiles(event)) return;
     const next = event.relatedTarget;
     if (next && shellRef.current && shellRef.current.contains(next)) return;
+    clearExternalDropTargets();
     draggingRef.current = false;
     setDragging(false);
   };
@@ -371,17 +418,35 @@ function MountedAtomicEditor({
     const dataTransfer = event.dataTransfer;
     if (!dataTransfer || !dragHasFiles(event)) return;
     const files = Array.from(dataTransfer.files || []);
+    clearExternalDropTargets();
     if (!files.some(isImageFile)) return;
     event.preventDefault();
     event.stopPropagation();
     draggingRef.current = false;
     setDragging(false);
-    const galleryTarget =
-      event.target instanceof Element
-        ? event.target.closest(".cm-atomic-gallery-block")
-        : null;
+    const hit = event.target instanceof Element ? event.target : null;
+    const hitCard = hit?.closest(".cm-atomic-gallery-card");
+    const galleryTarget = hit?.closest(".cm-atomic-gallery-block");
+    const standaloneTarget = !galleryTarget ? hit?.closest(".cm-atomic-image") : null;
+
+    let dropPlacement = null;
+    if (galleryTarget) {
+      let side = "right";
+      let cardIndex;
+      if (hitCard) {
+        const rect = hitCard.getBoundingClientRect();
+        side = event.clientX < rect.left + rect.width / 2 ? "left" : "right";
+        cardIndex = Number.parseInt(hitCard.dataset.index || "0", 10);
+      }
+      dropPlacement = { kind: "gallery", galleryTarget, side, cardIndex };
+    } else if (standaloneTarget) {
+      const rect = standaloneTarget.getBoundingClientRect();
+      const side = event.clientX < rect.left + rect.width / 2 ? "left" : "right";
+      dropPlacement = { kind: "standalone", imageWrap: standaloneTarget, side };
+    }
+
     let at = null;
-    if (!galleryTarget) {
+    if (!dropPlacement) {
       try {
         const view = getView();
         if (view) {
@@ -392,7 +457,7 @@ function MountedAtomicEditor({
         at = null;
       }
     }
-    uploadFiles(files, at, galleryTarget);
+    uploadFiles(files, at, dropPlacement);
   };
 
   const onPasteCapture = (event) => {

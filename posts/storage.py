@@ -319,7 +319,10 @@ def privatize_post_media(post) -> bool:
     for name, literals in literals_by_name.items():
         if name in known:
             continue
-        if not name.startswith("posts/"):
+        is_inline_asset = name.startswith("posts/") or (
+            name.startswith("projects/") and "/inline/" in name
+        )
+        if not is_inline_asset:
             continue
         if not _public_storage().exists(name):
             continue
@@ -328,13 +331,24 @@ def privatize_post_media(post) -> bool:
             to_move.add(name)
 
     # Also private-ize leftover inline files under the post's own slug directory
-    # (for example, an image removed from the body before withdrawing).
-    inline_dir = Path(settings.MEDIA_ROOT) / "posts" / str(post.slug or "")
-    if post.slug and inline_dir.is_dir():
-        for path in inline_dir.iterdir():
-            if not path.is_file():
+    # (for example, an image removed from the body before withdrawing), including
+    # nested ``inline/<uuid>/`` uploads for both articles and projects.
+    leftover_roots: list[tuple[Path, str]] = []
+    if post.slug:
+        leftover_roots.append((Path(settings.MEDIA_ROOT) / "posts" / str(post.slug), f"posts/{post.slug}"))
+        if post.category == "projects":
+            leftover_roots.append((
+                Path(settings.MEDIA_ROOT) / "projects" / str(post.slug) / "inline",
+                f"projects/{post.slug}/inline",
+            ))
+    for base_dir, prefix in leftover_roots:
+        if not base_dir.is_dir():
+            continue
+        for path in base_dir.rglob("*"):
+            if path.is_symlink() or not path.is_file():
                 continue
-            name = f"posts/{post.slug}/{path.name}"
+            rel_part = path.relative_to(base_dir).as_posix()
+            name = f"{prefix}/{rel_part}"
             if name in known or name in to_move:
                 continue
             literals = literals_by_name.get(name, set()) | {_url_for_storage_name(name)}

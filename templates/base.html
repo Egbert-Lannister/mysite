@@ -7,7 +7,7 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 	<title>{% block title %}TechBlog{% endblock %}</title>
 	<meta name="description" content="{% block meta_description %}{% translate "Engineering notes, research, and selected projects." %}{% endblock %}">
-	<meta name="theme-color" content="#f7f8f6" id="theme-color-meta">
+	<meta name="theme-color" content="#fafafa" id="theme-color-meta">
 	<link rel="alternate" type="application/rss+xml" title="RSS" href="/rss.xml">
 	<link rel="icon" type="image/svg+xml" href="{% static 'images/favicon.svg' %}?v=20261029-folio">
 	<link rel="icon" type="image/png" sizes="32x32" href="{% static 'images/favicon-32.png' %}?v=20261029-folio">
@@ -29,21 +29,21 @@
 			darkMode: "class",
 			theme: { extend: {
 				fontFamily: {
-					sans: ["Inter", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", "system-ui", "sans-serif"],
-					display: ["Iowan Old Style", "Palatino Linotype", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", "Georgia", "serif"],
-					mono: ["SFMono-Regular", "Consolas", "Liberation Mono", "Menlo", "monospace"]
+					sans: ["Inter", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "system-ui", "sans-serif"],
+					display: ["Inter", "SF Pro Display", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "system-ui", "sans-serif"],
+					mono: ["JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", "Menlo", "monospace"]
 				},
 				colors: {
-					accent: {50:"#eff9f3",100:"#e0f2e8",200:"#bfe4cf",300:"#8ed0ae",400:"#48b884",500:"#209266",600:"#167a55",700:"#0f6041",800:"#104c36",900:"#103d2d"},
-					ink: {50:"#f7f8f6",100:"#eff2ef",200:"#e1e5e1",300:"#cbd2cc",400:"#96a199",500:"#646e67",600:"#525d56",700:"#3d4741",800:"#29312c",900:"#171a18",950:"#101312"}
+					accent: {50:"#eef2ff",100:"#e0e7ff",200:"#c7d2fe",300:"#a5b4fc",400:"#818cf8",500:"#6366f1",600:"#4f46e5",700:"#4338ca",800:"#3730a3",900:"#312e81",950:"#1e1b4b"},
+					ink: {50:"#fafafa",100:"#f4f4f5",200:"#e4e4e7",300:"#d4d4d8",400:"#a1a1aa",500:"#71717a",600:"#52525b",700:"#3f3f46",800:"#27272a",900:"#18181b",950:"#09090b"}
 				}
 			} }
 		};
 	</script>
 	<link rel="stylesheet" href="{% static 'css/chinese-font.css' %}?v=20261029">
-	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261221-gallery3">
+	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261222-linear1">
 	{{ public_js_labels|json_script:"public-ui-labels" }}
-	<script defer src="{% static 'js/site.js' %}?v=20261221-gallery3"></script>
+	<script defer src="{% static 'js/site.js' %}?v=20261222-linear1"></script>
 	{% block extra_head %}{% endblock %}
 </head>
 <body class="text-ink-900 dark:text-ink-100 antialiased">
@@ -57,16 +57,16 @@
 
 	<header class="site-header sticky top-0 z-40">
 		<div class="max-w-7xl mx-auto px-5 sm:px-8 lg:px-10">
-			<div class="site-header-row flex items-center justify-between gap-4 h-20">
+			<div class="site-header-row flex items-center justify-between gap-4 h-[68px]">
 				<a href="{{ index_url }}" class="site-brand" {% if request.path == index_url %}aria-current="page"{% endif %} aria-label="{% translate "TechBlog home" %}">
-					<img src="{% static 'images/avatar-96.webp' %}" srcset="{% static 'images/avatar-192.webp' %} 2x" width="40" height="40" class="site-brand-avatar" alt="">
+					<img src="{% static 'images/avatar-96.webp' %}" srcset="{% static 'images/avatar-192.webp' %} 2x" width="36" height="36" class="site-brand-avatar" alt="">
 					<span class="site-brand-copy">
 						<span class="site-brand-title"><span class="site-brand-name">TechBlog</span><span class="site-brand-dot" aria-hidden="true"></span></span>
 						<span class="site-brand-byline">{% translate "by Egbert Lannister" %}</span>
 					</span>
 				</a>
 
-				<nav class="hidden lg:flex items-center gap-4 xl:gap-8" aria-label="{% translate "Primary navigation" %}">
+				<nav class="hidden lg:flex items-center gap-1.5 xl:gap-2" aria-label="{% translate "Primary navigation" %}">
 					<a href="{{ engineering_url }}" class="nav-link" {% if request.path == engineering_url or post.category == 'engineering' %}aria-current="page"{% endif %}>{% translate "Engineering" %}</a>
 					<a href="{{ research_url }}" class="nav-link" {% if request.path == research_url or post.category == 'research' %}aria-current="page"{% endif %}>{% translate "Research" %}</a>
 					<a href="{{ notes_url }}" class="nav-link" {% if request.path == notes_url or post.category == 'notes' %}aria-current="page"{% endif %}>{% translate "Notes" %}</a>

@@ -10,6 +10,7 @@ from pathlib import Path
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.templatetags.static import static
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -20,7 +21,7 @@ from .admin_uploads import (
     PROJECT_SESSION_KEY,
 )
 from .models import Post, UploadDraft
-from .storage import media_storage, publish_post_media
+from .storage import media_storage, privatize_post_media, publish_post_media
 from .test_upload_draft_persistence import project_payload
 from .utils import render_markdown_with_toc
 
@@ -442,3 +443,143 @@ class CustomGalleryMarkdownTests(TestCase):
         )
         self.assertIn("Normal text.", html)
         self.assertNotIn("atomic-gallery", html)
+
+
+class ImageUploadHardeningAndFullscreenTests(AtomicEditorUploadBase):
+    def test_clipboard_blob_without_extension_uses_content_type(self):
+        data = self.blank_article()
+        token = data["editor_token"]
+        blob = SimpleUploadedFile("blob", png_bytes("teal"), content_type="image/png")
+        response = self.client.post(
+            reverse("admin_upload_inline_image"),
+            {"editor_token": token, "image": blob},
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["path"].endswith(".png"), payload["path"])
+        row = UploadDraft.objects.get(token=token)
+        self.assertEqual(row.data["image_count"], 1)
+
+    def test_cross_editor_preview_url_is_normalized_on_project_publish(self):
+        data = self.blank_project()
+        token = data["editor_token"]
+        upload = self.client.post(
+            reverse("admin_project_upload_inline_image"),
+            {"editor_token": token, "image": image_upload("Cross Field.png")},
+        )
+        self.assertEqual(upload.status_code, 200, upload.content)
+        preview_md = upload.json()["preview_markdown"]
+        payload = project_payload(
+            data,
+            title="Cross Field Project",
+            slug="cross-field-project",
+            content="Overview body",
+            project_method=preview_md,
+            action="publish",
+        )
+        saved = self.client.post(reverse("admin_project_upload_preview"), payload)
+        self.assertEqual(saved.status_code, 302, saved.content)
+        post = Post.objects.get(slug="cross-field-project")
+        self.assertIn("/media/posts/cross-field-project/", post.project_method)
+        self.assertNotIn("/admin/project-upload/asset/", post.project_method)
+
+    def test_project_inline_image_is_privatized_when_withdrawn_to_draft(self):
+        project = Post.objects.create(
+            title="Published Project",
+            slug="published-project",
+            category="projects",
+            content="Overview",
+            project_method="",
+            description="",
+            published=True,
+            date=timezone.now(),
+        )
+        upload = self.client.post(
+            reverse("admin_post_inline_image"),
+            {"post_id": str(project.pk), "image": image_upload("Method Shot.png")},
+        )
+        self.assertEqual(upload.status_code, 200, upload.content)
+        payload = upload.json()
+        self.assertTrue(payload["url"].startswith("/media/projects/published-project/inline/"))
+        relative = payload["url"].removeprefix("/media/")
+        self.assertTrue((self.media_root / relative).is_file())
+
+        project.project_method = payload["markdown"]
+        project.published = False
+        project.save(update_fields=["project_method", "published", "updated_at"])
+        self.assertTrue(privatize_post_media(project))
+        project.refresh_from_db()
+        self.assertIn(f"/admin/draft-media/{relative}", project.project_method)
+        self.assertTrue((self.private_root / relative).is_file())
+        self.assertFalse((self.media_root / relative).exists())
+
+    def test_project_preview_renders_thumbnails_metadata_and_fullscreen_controls(self):
+        data = self.blank_project()
+        token = data["editor_token"]
+        payload = project_payload(
+            data,
+            action="add_media",
+            new_media_files=[image_upload("Result Plot.png", "green")],
+            project_cover=image_upload("Cover Shot.png", "blue"),
+        )
+        added = self.client.post(reverse("admin_project_upload_preview"), payload)
+        self.assertEqual(added.status_code, 302, added.content)
+
+        page = self.client.get(reverse("admin_project_upload_preview") + f"?draft={token}")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "media-thumb-cover")
+        self.assertContains(page, "8×5")
+        self.assertContains(page, "data-tab-fullscreen-scope")
+        self.assertContains(page, "data-tab-fullscreen-toggle")
+
+        cover_url = page.context["cover_preview_url"]
+        self.assertTrue(cover_url.startswith(f"/admin/project-upload/asset/{token}/"))
+        cover_resp = self.client.get(cover_url)
+        self.assertEqual(cover_resp.status_code, 200)
+        b"".join(cover_resp.streaming_content)
+        cover_resp.close()
+
+    def test_article_preview_and_change_form_expose_tab_fullscreen_controls(self):
+        article_token = self.blank_article()["editor_token"]
+        article_page = self.client.get(
+            reverse("admin_upload_preview") + f"?draft={article_token}"
+        )
+        self.assertEqual(article_page.status_code, 200)
+        self.assertContains(article_page, "data-tab-fullscreen-scope")
+        self.assertContains(article_page, "data-tab-fullscreen-toggle")
+        self.assertContains(article_page, 'data-fs-mode="editor"')
+
+        post = Post.objects.create(
+            title="Fullscreen Post",
+            slug="fullscreen-post",
+            category="notes",
+            content="# Hello",
+            description="",
+            published=True,
+            date=timezone.now(),
+        )
+        change_page = self.client.get(reverse("admin:posts_post_change", args=[post.pk]))
+        self.assertEqual(change_page.status_code, 200)
+        self.assertContains(change_page, "data-tab-fullscreen-toggle")
+        self.assertContains(change_page, static("admin/workflow.css"))
+
+    def test_series_cover_endpoint_rejects_mismatched_extension(self):
+        jpeg_stream = io.BytesIO()
+        Image.new("RGB", (6, 6), "orange").save(jpeg_stream, "JPEG")
+        fake_png = SimpleUploadedFile("fake.png", jpeg_stream.getvalue(), content_type="image/png")
+        response = self.client.post(reverse("admin_upload_cover_image"), {"image": fake_png})
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.json()["ok"])
+
+    def test_admin_header_renders_light_dark_theme_toggle(self):
+        for url in (
+            reverse("admin:index"),
+            reverse("admin:posts_post_changelist"),
+            reverse("admin_upload"),
+        ):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, "data-admin-theme-toggle")
+            self.assertContains(response, "switchTheme('light')")
+            self.assertContains(response, "switchTheme('dark')")

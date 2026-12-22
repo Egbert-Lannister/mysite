@@ -80,6 +80,13 @@ _UPLOAD_IMAGE_FORMATS = {
     "gif": "GIF",
     "webp": "WEBP",
 }
+_MIME_TO_IMAGE_EXTENSION = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +168,62 @@ def _verify_upload_image(path: Path, extension: str) -> None:
         Image.DecompressionBombWarning, Image.DecompressionBombError,
     ) as exc:
         raise ValueError(f"图片校验失败，已跳过: {path.name}") from exc
+
+
+def validate_uploaded_image(
+    upload: Any,
+    *,
+    max_size: int | None = None,
+    allow_content_type_extension: bool = False,
+) -> str:
+    """Validate an uploaded image stream (extension, size, format match, bomb guard)."""
+    if upload is None:
+        raise ValueError("请选择要上传的图片。")
+    raw_name = str(getattr(upload, "name", "") or "")
+    extension = Path(raw_name).suffix.lower().lstrip(".")
+    if not extension and allow_content_type_extension:
+        content_type = str(getattr(upload, "content_type", "") or "").split(";", 1)[0].strip().lower()
+        extension = _MIME_TO_IMAGE_EXTENSION.get(content_type, "")
+    configured_allowed = getattr(settings, "UPLOAD_ALLOWED_IMAGE_EXTENSIONS", ALLOWED_IMAGE_EXTENSIONS)
+    allowed = {str(ext).lower().lstrip(".") for ext in configured_allowed} & set(_UPLOAD_IMAGE_FORMATS)
+    if extension not in allowed:
+        raise ValueError(f"不支持的图片格式: .{extension or '未知'}")
+    limit = int(
+        max_size
+        if max_size is not None
+        else getattr(settings, "UPLOAD_MAX_FILE_SIZE", MAX_FILE_SIZE)
+    )
+    size = getattr(upload, "size", 0) or 0
+    if size > limit:
+        raise ValueError(f"图片文件过大，最大允许 {max(1, limit // (1024 * 1024))} MB")
+    expected = _UPLOAD_IMAGE_FORMATS[extension]
+    try:
+        if hasattr(upload, "seek"):
+            upload.seek(0)
+        with python_warnings.catch_warnings():
+            python_warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(upload) as image:
+                actual = (image.format or "").upper()
+                width, height = image.size
+                if actual != expected:
+                    raise ValueError("图片扩展名与文件内容不一致。")
+                image.verify()
+        if width < 1 or height < 1:
+            raise ValueError("图片尺寸无效。")
+    except ValueError:
+        raise
+    except (
+        UnidentifiedImageError, OSError, SyntaxError,
+        Image.DecompressionBombWarning, Image.DecompressionBombError,
+    ) as exc:
+        raise ValueError("不是有效的图片文件。") from exc
+    finally:
+        if hasattr(upload, "seek"):
+            try:
+                upload.seek(0)
+            except Exception:
+                pass
+    return extension
 
 
 # ---------------------------------------------------------------------------

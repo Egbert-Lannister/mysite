@@ -24,11 +24,28 @@
   // native file selection and the dropzone below still work normally.
   $$("form[data-workflow-form] input[type='file']").forEach((input) => { input.hasChangeListener = true; });
 
+  function formatBytes(bytes) {
+    const size = Number(bytes || 0);
+    if (!size) return "";
+    if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(size / 1024))} KB`;
+  }
+
   const dropzone = $("#drop-zone");
   const fileInput = $("#file-input");
   const fileName = $("#file-name");
   if (dropzone && fileInput) {
-    const updateName = () => { if (fileName) fileName.textContent = fileInput.files[0]?.name || "点击选择文件或拖拽到此处"; };
+    const defaultLabel = fileName?.textContent || "点击选择文件或拖拽到此处";
+    const updateName = () => {
+      if (!fileName) return;
+      const selected = fileInput.files && fileInput.files[0];
+      if (!selected) {
+        fileName.textContent = defaultLabel;
+        return;
+      }
+      const sizeText = formatBytes(selected.size);
+      fileName.textContent = sizeText ? `${selected.name}（${sizeText}）` : selected.name;
+    };
     fileInput.addEventListener("change", updateName);
     ["dragenter", "dragover", "dragleave", "drop"].forEach((name) => dropzone.addEventListener(name, (event) => {
       event.preventDefault(); event.stopPropagation();
@@ -281,5 +298,226 @@
 
   if (window.flatpickr) {
     $$("input[data-datetime]").forEach((input) => window.flatpickr(input, { enableTime: true, enableSeconds: true, dateFormat: "Y-m-d H:i:S", allowInput: true, time_24hr: true }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // In-browser tab fullscreen (viewport focus mode inside current browser tab)
+  // ---------------------------------------------------------------------------
+  let activeFullscreenScope = null;
+  let lastTriggerButton = null;
+
+  function syncAutosaveMirrors() {
+    const primary = $("[data-autosave-status]");
+    if (!primary) return;
+    const text = primary.textContent || "";
+    const isError = primary.dataset.error === "true";
+    $$("[data-autosave-mirror]").forEach((el) => {
+      el.textContent = text;
+      el.style.color = isError ? "var(--admin-danger)" : "";
+    });
+  }
+
+  const primaryAutosave = $("[data-autosave-status]");
+  if (primaryAutosave) {
+    const autosaveObserver = new MutationObserver(syncAutosaveMirrors);
+    autosaveObserver.observe(primaryAutosave, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-error"],
+    });
+    syncAutosaveMirrors();
+  }
+
+  function updateScopeLayout(scope, mode) {
+    if (!scope) return;
+    scope.dataset.fsLayout = mode;
+    $$("[data-fs-mode]", scope).forEach((btn) => {
+      const active = btn.dataset.fsMode === mode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function setToggleState(scope, isFullscreen) {
+    $$("[data-tab-fullscreen-toggle]", scope).forEach((btn) => {
+      btn.setAttribute("aria-pressed", isFullscreen ? "true" : "false");
+      btn.textContent = isFullscreen
+        ? (btn.dataset.exitLabel || "退出全屏 (Esc)")
+        : (btn.dataset.enterLabel || "标签页全屏");
+      btn.classList.toggle("workflow-button-primary", isFullscreen && btn.classList.contains("workflow-button"));
+    });
+  }
+
+  function exitTabFullscreen(restoreFocus = true) {
+    if (!activeFullscreenScope) return;
+    const scope = activeFullscreenScope;
+    scope.classList.remove("is-tab-fullscreen");
+    setToggleState(scope, false);
+    activeFullscreenScope = null;
+    document.documentElement.classList.remove("has-tab-fullscreen");
+    if (restoreFocus && lastTriggerButton && lastTriggerButton.isConnected) {
+      lastTriggerButton.focus();
+    }
+    lastTriggerButton = null;
+  }
+
+  function enterTabFullscreen(scope, triggerButton) {
+    if (!scope) return;
+    if (activeFullscreenScope && activeFullscreenScope !== scope) {
+      exitTabFullscreen(false);
+    }
+    activeFullscreenScope = scope;
+    lastTriggerButton = triggerButton || null;
+    scope.classList.add("is-tab-fullscreen");
+    document.documentElement.classList.add("has-tab-fullscreen");
+    setToggleState(scope, true);
+    syncAutosaveMirrors();
+    window.dispatchEvent(new Event("resize"));
+  }
+
+  function toggleTabFullscreen(scope, triggerButton) {
+    if (!scope) return;
+    if (activeFullscreenScope === scope) {
+      exitTabFullscreen(true);
+    } else {
+      enterTabFullscreen(scope, triggerButton);
+    }
+  }
+
+  document.addEventListener("click", (event) => {
+    const modeBtn = event.target.closest("[data-fs-mode]");
+    if (modeBtn) {
+      const scope = modeBtn.closest("[data-tab-fullscreen-scope]");
+      if (scope) {
+        event.preventDefault();
+        updateScopeLayout(scope, modeBtn.dataset.fsMode || "split");
+        window.dispatchEvent(new Event("resize"));
+      }
+      return;
+    }
+    const toggleBtn = event.target.closest("[data-tab-fullscreen-toggle]");
+    if (toggleBtn) {
+      const scope = toggleBtn.closest("[data-tab-fullscreen-scope], .atomic-markdown-shell");
+      if (scope) {
+        event.preventDefault();
+        toggleTabFullscreen(scope, toggleBtn);
+      }
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && activeFullscreenScope) {
+      // Let gallery caption inputs handle Escape first to cancel caption edit.
+      if (event.target && event.target.classList && event.target.classList.contains("cm-atomic-gallery-caption")) {
+        return;
+      }
+      event.preventDefault();
+      exitTabFullscreen(true);
+      return;
+    }
+    if (event.altKey && event.shiftKey && event.key.toLowerCase() === "f") {
+      const target = document.activeElement;
+      const scope =
+        activeFullscreenScope ||
+        target?.closest?.("[data-tab-fullscreen-scope], .atomic-markdown-shell") ||
+        $("[data-tab-fullscreen-scope]");
+      if (scope) {
+        event.preventDefault();
+        const btn = scope.querySelector("[data-tab-fullscreen-toggle]");
+        toggleTabFullscreen(scope, btn);
+      }
+    }
+  });
+
+  // For standalone Atomic Editors not inside a preview workspace (e.g., ProjectAdmin's
+  // Method / Experiments / Conclusion fields), attach a tab-fullscreen button directly
+  // to the editor toolbar once React mounts it.
+  function attachStandaloneEditorFullscreen() {
+    $$(".atomic-markdown-shell").forEach((shell) => {
+      if (shell.closest("[data-tab-fullscreen-scope]")) return;
+      const toolbar = shell.querySelector(".atomic-markdown-toolbar");
+      if (!toolbar || toolbar.querySelector("[data-tab-fullscreen-toggle]")) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "atomic-shell-fs-btn";
+      btn.dataset.tabFullscreenToggle = "true";
+      btn.dataset.enterLabel = "标签页全屏";
+      btn.dataset.exitLabel = "退出全屏 (Esc)";
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = "在浏览器标签页内全屏编辑（Alt+Shift+F / Esc 退出）";
+      btn.textContent = "标签页全屏";
+      toolbar.appendChild(btn);
+    });
+  }
+
+  // Attach a draggable vertical divider between editor and preview columns in split grids.
+  function attachSplitResizers() {
+    $$("[data-tab-fullscreen-scope]").forEach((scope) => {
+      const grid = scope.querySelector(".workflow-editor-grid, .post-md-preview-wrap");
+      if (!grid || grid.classList.contains("has-split-resizer")) return;
+      const leftPane = grid.querySelector("[data-fs-editor-pane], .post-md-editor-col");
+      const rightPane = grid.querySelector("[data-fs-preview-pane], .post-md-preview-pane");
+      if (!leftPane || !rightPane) return;
+
+      const resizer = document.createElement("div");
+      resizer.className = "tab-fs-resizer";
+      resizer.setAttribute("role", "separator");
+      resizer.setAttribute("aria-orientation", "vertical");
+      resizer.setAttribute("aria-label", "拖动调整左右分屏宽度");
+      resizer.title = "左右拖动调整 Markdown 与预览宽度（双击恢复 50:50）";
+      grid.insertBefore(resizer, rightPane);
+      grid.classList.add("has-split-resizer");
+
+      resizer.addEventListener("dblclick", (event) => {
+        event.preventDefault();
+        grid.style.removeProperty("--fs-left-fr");
+        grid.style.removeProperty("--fs-right-fr");
+        window.dispatchEvent(new Event("resize"));
+      });
+
+      resizer.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        resizer.classList.add("is-dragging");
+        try { resizer.setPointerCapture(event.pointerId); } catch (_) {}
+
+        const onMove = (moveEvent) => {
+          const rect = grid.getBoundingClientRect();
+          if (rect.width <= 120) return;
+          const ratio = Math.max(0.22, Math.min(0.78, (moveEvent.clientX - rect.left) / rect.width));
+          grid.style.setProperty("--fs-left-fr", `${(ratio * 100).toFixed(2)}fr`);
+          grid.style.setProperty("--fs-right-fr", `${((1 - ratio) * 100).toFixed(2)}fr`);
+        };
+
+        const finish = () => {
+          resizer.classList.remove("is-dragging");
+          resizer.removeEventListener("pointermove", onMove);
+          resizer.removeEventListener("pointerup", finish);
+          resizer.removeEventListener("pointercancel", finish);
+          window.dispatchEvent(new Event("resize"));
+        };
+
+        resizer.addEventListener("pointermove", onMove);
+        resizer.addEventListener("pointerup", finish);
+        resizer.addEventListener("pointercancel", finish);
+      });
+    });
+  }
+
+  attachSplitResizers();
+  attachStandaloneEditorFullscreen();
+  let fsAttachFrame = 0;
+  const bodyObserver = new MutationObserver(() => {
+    if (fsAttachFrame) return;
+    fsAttachFrame = requestAnimationFrame(() => {
+      fsAttachFrame = 0;
+      attachSplitResizers();
+      attachStandaloneEditorFullscreen();
+    });
+  });
+  if (document.body) {
+    bodyObserver.observe(document.body, { childList: true, subtree: true });
   }
 })();

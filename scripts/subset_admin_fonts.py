@@ -37,7 +37,7 @@ UNFOLD_FONTS = UNFOLD_DIR / "static" / "unfold" / "fonts"
 
 # Places that can reference an icon name.
 SCAN_ROOTS = [UNFOLD_DIR, BASE_DIR / "templates", BASE_DIR / "mysite", BASE_DIR / "posts"]
-SCAN_SUFFIXES = {".html", ".py"}
+SCAN_SUFFIXES = {".html", ".py", ".js"}
 
 ICON_SPAN_RE = re.compile(r"material-symbols-outlined[^>]*>(.*?)</(?:span|div)>", re.S)
 ICON_CONFIG_RE = re.compile(r'(?:"icon"|"site_symbol"|"SITE_SYMBOL"|icon)\s*[:=]\s*"([a-z0-9_]+)"')
@@ -46,14 +46,18 @@ WORD_RE = re.compile(r"[a-z0-9_]+")
 # Icons that templates may pick at runtime, plus room to add sidebar entries
 # without regenerating the font.
 EXTRA_ICONS = {
-    "arrow_drop_down", "arrow_drop_up", "bar_chart", "bookmark", "calendar_month",
-    "check", "check_circle", "chevron_left", "close_fullscreen", "content_copy",
-    "dashboard", "description", "done", "error", "expand_less", "folder",
-    "functions", "group", "home", "image", "info", "key", "keyboard_arrow_down",
-    "keyboard_arrow_left", "keyboard_arrow_right", "keyboard_arrow_up", "language",
-    "list", "mail", "menu", "more_vert", "navigate_before", "navigate_next",
-    "notifications", "remove", "save", "schedule", "sell", "star", "sync",
-    "translate", "trending_up", "warning",
+    "arrow_downward", "arrow_downward_alt", "arrow_drop_down", "arrow_drop_up",
+    "arrow_upward", "arrow_upward_alt", "bar_chart", "bookmark", "calendar_month",
+    "check", "check_circle", "chevron_left", "close", "close_fullscreen", "computer",
+    "content_copy", "contrast", "dark_mode", "dashboard", "description", "done",
+    "error", "expand_less", "folder", "fullscreen", "fullscreen_exit", "functions",
+    "group", "home", "image", "info", "key", "keyboard_arrow_down",
+    "keyboard_arrow_left", "keyboard_arrow_right", "keyboard_arrow_up",
+    "keyboard_command_key", "keyboard_control_key", "keyboard_return", "language",
+    "light_mode", "list", "mail", "manage_search", "menu", "more_vert",
+    "navigate_before", "navigate_next", "notifications", "progress_activity",
+    "remove", "save", "schedule", "search", "sell", "star", "sync", "translate",
+    "trending_up", "unfold_more", "warning",
 }
 
 # The "latin" range Google Fonts serves by default. Anything outside it (CJK,
