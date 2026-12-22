@@ -247,6 +247,18 @@ a.workflow-panel:hover {
   color: var(--admin-text-muted, #71717a);
 }
 
+select.admin-input option,
+select.admin-input optgroup {
+  background-color: #ffffff;
+  color: #18181b;
+}
+
+.dark select.admin-input option,
+.dark select.admin-input optgroup {
+  background-color: #18181c;
+  color: #f4f4f5;
+}
+
 .field-has-error .admin-input {
   border-color: var(--admin-danger, #dc2626);
 }

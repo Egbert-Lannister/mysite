@@ -937,6 +937,29 @@ body textarea::placeholder {
   opacity: 1;
 }
 
+/* Native <select> dropdown popup options (prevents Unfold *:text-base-700 invisible dark-on-dark options on Windows Chromium) */
+body select option,
+body select optgroup,
+body #changelist-actions select option,
+body .changelist-actions select option {
+  background-color: #ffffff !important;
+  color: #18181b !important;
+}
+
+.dark body select option,
+.dark body select optgroup,
+.dark body #changelist-actions select option,
+.dark body .changelist-actions select option {
+  background-color: #18181c !important;
+  color: #f4f4f5 !important;
+}
+
+body #changelist-actions select {
+  background-color: rgba(255, 255, 255, 0.18) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
+  color: #ffffff !important;
+}
+
 body .helptext,
 body .help_text,
 body .change-form .leading-relaxed.text-xs {

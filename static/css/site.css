@@ -244,6 +244,16 @@ img, video { height: auto; }
   transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease, width 0.2s ease;
 }
 .ui-input::placeholder { color: var(--color-text-muted); }
+select option,
+select optgroup {
+  background-color: #ffffff;
+  color: #09090b;
+}
+html.dark select option,
+html.dark select optgroup {
+  background-color: #18181c;
+  color: #fafafa;
+}
 .ui-input:focus {
   outline: none;
   border-color: var(--color-accent);

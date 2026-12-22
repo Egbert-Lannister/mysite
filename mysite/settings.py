@@ -205,7 +205,7 @@ UNFOLD = {
         # Refresh the local icon subset even when Unfold's default URL is cached.
         lambda request: static("unfold/fonts/material-symbols/styles.css") + "?v=20261222-icons3",
         lambda request: static("css/chinese-font.css"),
-        lambda request: static("admin/theme.css") + "?v=20261222-linear3",
+        lambda request: static("admin/theme.css") + "?v=20261222-linear4",
     ],
     "DASHBOARD_CALLBACK": "mysite.admin_config.dashboard_callback",
     "BORDER_RADIUS": "8px",
