@@ -3,13 +3,13 @@
 
 {% block extrahead %}{{ block.super }}
 <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
-<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear1">
-<link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic8">
-<script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear1"></script>
+<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2">
+<link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic9">
+<script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>
 <meta name="atomic-upload-url" content="{% url 'admin_post_inline_image' %}">
 <meta name="atomic-post-id" content="{{ original.pk|default:'' }}">
 <meta name="atomic-content-mode" content="{% if original.project_content_mode == 'html' %}html{% else %}markdown{% endif %}">
-<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic8"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic9"></script>
 <style>
 /* 编辑页内容区加宽（Unfold 在 change_form 下往往仍用 container 限制宽度） */
 body.app-posts.model-post.change-form #content,

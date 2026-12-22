@@ -3,11 +3,19 @@
 {% load static %}
 {% block title %}{{ project.title }} · {% translate "Projects" %}{% endblock %}
 {% block meta_description %}{{ project.description|default:project.title }}{% endblock %}
+{% block og_type %}article{% endblock %}
+{% block og_title %}{{ project.title }} · TechBlog{% endblock %}
+{% block og_description %}{{ project.description|default:project.title }}{% endblock %}
+{% block og_image %}{% if project.project_cover %}{{ request.scheme }}://{{ request.get_host }}{{ project.project_cover.url }}{% else %}{{ request.scheme }}://{{ request.get_host }}{% static 'images/favicon-512.png' %}{% endif %}{% endblock %}
+{% block twitter_card %}{% if project.project_cover %}summary_large_image{% else %}summary{% endif %}{% endblock %}
+{% block twitter_title %}{{ project.title }} · TechBlog{% endblock %}
+{% block twitter_description %}{{ project.description|default:project.title }}{% endblock %}
+{% block header_progress %}<div id="reading-progress" class="reading-progress" aria-hidden="true"></div>{% endblock %}
 {% block extra_head %}
 <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
 <script defer src="{% static 'vendor/katex/katex.min.js' %}"></script>
 <script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script>
-<script defer src="{% static 'js/article.js' %}?v=20261029-review-fixes"></script>
+<script defer src="{% static 'js/article.js' %}?v=20261222-linear2"></script>
 {% endblock %}
 
 {% block content %}

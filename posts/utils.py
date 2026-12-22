@@ -243,22 +243,67 @@ def _mark_image_tables(html: str) -> str:
     return _IMAGE_TABLE_RE.sub(replace_table, html)
 
 
+_LANG_CLASS_CLEAN_RE = re.compile(r"[^a-z0-9_+#-]")
+
+
 def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
     """
     Render markdown to HTML with syntax highlighting, TOC extraction,
     and LaTeX math preservation (rendered client-side via KaTeX).
     Returns (html, toc_items)
     """
+    from django.core.cache import cache
     import markdown
     from markdown.extensions.toc import TocExtension
     from markdown.extensions.codehilite import CodeHiliteExtension
-    from markdown.extensions.fenced_code import FencedCodeExtension
+    from markdown.extensions.fenced_code import FencedBlockPreprocessor, FencedCodeExtension
+
+    raw_input = content or ""
+    cache_key = f"md:toc:v3:{hashlib.sha256(raw_input.encode('utf-8')).hexdigest()}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        cached_html, cached_toc = cached
+        return cached_html, [dict(item) for item in cached_toc]
+
+    class _LangTaggedFencedBlockPreprocessor(FencedBlockPreprocessor):
+        def __init__(self, md_inst, config):
+            super().__init__(md_inst, config)
+            self.use_attr_list = True
+
+        def run(self, lines: list[str]) -> list[str]:
+            self.checked_for_deps = False
+            rewritten = []
+            in_fence = None
+            for line in lines:
+                stripped = line.lstrip()
+                fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+                if fence_match:
+                    marker, rest = fence_match.group(1), fence_match.group(2).strip()
+                    if in_fence is None:
+                        in_fence = marker[0] * len(marker)
+                        if rest and not rest.startswith("{") and " " not in rest:
+                            clean_lang = _LANG_CLASS_CLEAN_RE.sub("", rest.lower())
+                            if clean_lang:
+                                indent = line[: len(line) - len(stripped)]
+                                line = f"{indent}{marker}{{ .{clean_lang} .language-{clean_lang} }}"
+                    elif stripped.startswith(in_fence) and not rest:
+                        in_fence = None
+                rewritten.append(line)
+            result = super().run(rewritten)
+            return result
+
+    class _LangTaggedFencedCodeExtension(FencedCodeExtension):
+        def extendMarkdown(self, md_inst):
+            md_inst.registerExtension(self)
+            prep = _LangTaggedFencedBlockPreprocessor(md_inst, self.getConfigs())
+            prep.use_attr_list = True
+            md_inst.preprocessors.register(prep, "fenced_code_block", 25)
 
     # Custom image galleries are stored as hidden comment fences around normal
     # Markdown image lines. Convert them to a neutral HTML grid before math /
     # Markdown processing so neither the fences nor individual image paragraphs
     # leak into the public DOM.
-    content = _render_gallery_blocks(content or "")
+    content = _render_gallery_blocks(raw_input)
 
     # `` `$\Sigma$` `` → $\Sigma$ so math is not turned into <code> (KaTeX ignores code)
     content = _unwrap_math_wrapped_in_backticks_repeat(content)
@@ -268,7 +313,7 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
     
     extensions = [
         'tables',
-        FencedCodeExtension(),
+        _LangTaggedFencedCodeExtension(),
         CodeHiliteExtension(
             css_class='highlight',
             guess_lang=False,
@@ -346,5 +391,5 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
                 extract_toc_items(token['children'], depth + 1)
     
     extract_toc_items(toc_tokens)
-    
+    cache.set(cache_key, (html, [dict(item) for item in toc_items]), timeout=60 * 60 * 24)
     return html, toc_items

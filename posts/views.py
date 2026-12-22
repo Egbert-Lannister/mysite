@@ -7,8 +7,8 @@ from pathlib import Path
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Prefetch, Q
-from django.http import FileResponse, Http404, HttpResponseNotAllowed, JsonResponse
+from django.db.models import Count, Max, Prefetch, Q
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.translation import gettext
 from django.views.decorators.http import require_POST
@@ -103,6 +103,14 @@ def _assign_project_card_images(projects):
         project.card_image = images[0] if images else None
 
 
+def _annotated_series_queryset():
+    published_articles = Q(posts__published=True) & ~Q(posts__category="projects")
+    return Series.objects.annotate(
+        _post_count=Count("posts", filter=published_articles, distinct=True),
+        _latest_post_date=Max("posts__date", filter=published_articles),
+    )
+
+
 def index(request):
     published = Post.objects.filter(published=True).select_related("series").prefetch_related("tags")
     post_list = list(published.exclude(category="projects").order_by("-date")[:7])
@@ -112,7 +120,7 @@ def index(request):
         .order_by("-project_featured", "-date")[:3]
     )
     _assign_project_card_images(projects)
-    featured_series = Series.objects.filter(is_featured=True).order_by("order")[:3]
+    featured_series = _annotated_series_queryset().filter(is_featured=True).order_by("order")[:3]
 
     return render(request, "index.html", {
         "lead_post": post_list[0] if post_list else None,
@@ -164,17 +172,33 @@ def search(request):
     if query:
         if connection.vendor == "postgresql":
             from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
-            vector = SearchVector("title", weight="A") + SearchVector("content", weight="B")
+            vector = (
+                SearchVector("title", weight="A")
+                + SearchVector("description", "project_tech_stack", weight="B")
+                + SearchVector(
+                    "content",
+                    "project_method",
+                    "project_experiments",
+                    "project_conclusion",
+                    weight="C",
+                )
+            )
             sq = SearchQuery(query)
             posts = (
                 Post.objects.filter(published=True)
                 .annotate(rank=SearchRank(vector, sq))
-                .filter(rank__gte=0.1)
+                .filter(rank__gte=0.05)
                 .order_by("-rank", "-date")
             )
         else:
             posts = Post.objects.filter(
-                Q(title__icontains=query) | Q(description__icontains=query) | Q(content__icontains=query),
+                Q(title__icontains=query)
+                | Q(description__icontains=query)
+                | Q(content__icontains=query)
+                | Q(project_tech_stack__icontains=query)
+                | Q(project_method__icontains=query)
+                | Q(project_experiments__icontains=query)
+                | Q(project_conclusion__icontains=query),
                 published=True,
             ).order_by("-date")
     if query:
@@ -184,8 +208,20 @@ def search(request):
 
 
 def series_list(request):
-    series = Series.objects.all().order_by("order", "-created_at")
+    series = _annotated_series_queryset().order_by("order", "-created_at")
     return render(request, "series_list.html", {"series_list": series})
+
+
+def robots_txt(request):
+    sitemap_url = f"{request.scheme}://{request.get_host()}/sitemap.xml"
+    lines = [
+        "User-agent: *",
+        "Allow: /techblog/",
+        "Allow: /rss.xml",
+        "Disallow: /admin/",
+        f"Sitemap: {sitemap_url}",
+    ]
+    return HttpResponse("\n".join(lines) + "\n", content_type="text/plain; charset=utf-8")
 
 
 def series_detail(request, slug: str):

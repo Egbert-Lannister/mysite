@@ -141,7 +141,7 @@
       if (controller) controller.abort();
     }
 
-    async function runAutosave() {
+    async function runAutosave(isManual = false) {
       if (disabled || autosaveForm.dataset.submitting === "true" || !endpoint) return;
       clearTimeout(timer);
       clearTimeout(retryTimer);
@@ -155,7 +155,7 @@
       controller = new AbortController();
       const body = collectAutosaveFields(autosaveForm);
       body.set("_autosave_full", "1");
-      showStatus(statusEl, "正在自动保存…");
+      showStatus(statusEl, isManual ? "正在保存草稿…" : "正在自动保存…");
       try {
         const response = await fetch(endpoint, {
           method: "POST",
@@ -179,7 +179,8 @@
         }
         if (disabled) return;
         if (requestVersion === version) dirty = false;
-        showStatus(statusEl, `已自动保存 ${payload.saved_at || ""}`.trim(), false);
+        const prefix = isManual ? "已快捷保存" : "已自动保存";
+        showStatus(statusEl, `${prefix} ${payload.saved_at || ""}`.trim(), false);
         if (requestVersion !== version) scheduleAutosave(600);
       } catch (error) {
         if (error.name === "AbortError" || disabled) return;
@@ -189,6 +190,12 @@
         }
       }
     }
+
+    autosaveForm._triggerManualAutosave = () => {
+      version += 1;
+      dirty = true;
+      runAutosave(true);
+    };
 
     function flushAutosaveBeacon() {
       // Best-effort flush when leaving the page or clicking "continue later".
@@ -408,6 +415,27 @@
   });
 
   document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
+      const autosaveTarget = $("form[data-autosave-url]");
+      if (autosaveTarget && typeof autosaveTarget._triggerManualAutosave === "function") {
+        event.preventDefault();
+        autosaveTarget._triggerManualAutosave();
+        return;
+      }
+      const adminEditForm = $("#post_form, #project_form, #series_form");
+      if (adminEditForm) {
+        const continueBtn = adminEditForm.querySelector("button[name='_continue'], input[name='_continue'], button[name='_save'], input[name='_save']");
+        if (continueBtn) {
+          event.preventDefault();
+          if (typeof adminEditForm.requestSubmit === "function") {
+            adminEditForm.requestSubmit(continueBtn);
+          } else {
+            continueBtn.click();
+          }
+          return;
+        }
+      }
+    }
     if (event.key === "Escape" && activeFullscreenScope) {
       // Let gallery caption inputs handle Escape first to cancel caption edit.
       if (event.target && event.target.classList && event.target.classList.contains("cm-atomic-gallery-caption")) {

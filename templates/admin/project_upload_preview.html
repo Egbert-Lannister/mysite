@@ -3,9 +3,9 @@
 {% block title %}{% if is_blank_mode %}新建项目{% else %}项目预览与编辑{% endif %}{% endblock %}
 {% block content_title %}{% endblock %}
 {% block extrahead %}{{ block.super }}
-<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear1"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic8">
-<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear1"></script>
-<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic8"></script>
+<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic9">
+<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic9"></script>
 {{ atomic_editor_config|json_script:"atomic-editor-config" }}
 {% endblock %}
 {% block content %}

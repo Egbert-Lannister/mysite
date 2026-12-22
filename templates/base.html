@@ -8,6 +8,16 @@
 	<title>{% block title %}TechBlog{% endblock %}</title>
 	<meta name="description" content="{% block meta_description %}{% translate "Engineering notes, research, and selected projects." %}{% endblock %}">
 	<meta name="theme-color" content="#fafafa" id="theme-color-meta">
+	<link rel="canonical" href="{% block canonical_url %}{{ request.build_absolute_uri }}{% endblock %}">
+	<meta property="og:site_name" content="TechBlog">
+	<meta property="og:type" content="{% block og_type %}website{% endblock %}">
+	<meta property="og:title" content="{% block og_title %}TechBlog{% endblock %}">
+	<meta property="og:description" content="{% block og_description %}{% translate "Engineering notes, research, and selected projects." %}{% endblock %}">
+	<meta property="og:url" content="{{ request.build_absolute_uri }}">
+	<meta property="og:image" content="{% block og_image %}{{ request.scheme }}://{{ request.get_host }}{% static 'images/favicon-512.png' %}{% endblock %}">
+	<meta name="twitter:card" content="{% block twitter_card %}summary{% endblock %}">
+	<meta name="twitter:title" content="{% block twitter_title %}TechBlog{% endblock %}">
+	<meta name="twitter:description" content="{% block twitter_description %}{% translate "Engineering notes, research, and selected projects." %}{% endblock %}">
 	<link rel="alternate" type="application/rss+xml" title="RSS" href="/rss.xml">
 	<link rel="icon" type="image/svg+xml" href="{% static 'images/favicon.svg' %}?v=20261222-egbert">
 	<link rel="icon" type="image/png" sizes="32x32" href="{% static 'images/favicon-32.png' %}?v=20261222-egbert">
@@ -22,28 +32,11 @@
 			} catch (_) { /* System colors remain usable without storage. */ }
 		})();
 	</script>
-	<link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-	<script src="https://cdn.tailwindcss.com"></script>
-	<script>
-		tailwind.config = {
-			darkMode: "class",
-			theme: { extend: {
-				fontFamily: {
-					sans: ["Inter", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "system-ui", "sans-serif"],
-					display: ["Inter", "SF Pro Display", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "system-ui", "sans-serif"],
-					mono: ["JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", "Menlo", "monospace"]
-				},
-				colors: {
-					accent: {50:"#eef2ff",100:"#e0e7ff",200:"#c7d2fe",300:"#a5b4fc",400:"#818cf8",500:"#6366f1",600:"#4f46e5",700:"#4338ca",800:"#3730a3",900:"#312e81",950:"#1e1b4b"},
-					ink: {50:"#fafafa",100:"#f4f4f5",200:"#e4e4e7",300:"#d4d4d8",400:"#a1a1aa",500:"#71717a",600:"#52525b",700:"#3f3f46",800:"#27272a",900:"#18181b",950:"#09090b"}
-				}
-			} }
-		};
-	</script>
+	<link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261222-linear2">
 	<link rel="stylesheet" href="{% static 'css/chinese-font.css' %}?v=20261029">
-	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261222-linear1">
+	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261222-linear2">
 	{{ public_js_labels|json_script:"public-ui-labels" }}
-	<script defer src="{% static 'js/site.js' %}?v=20261222-linear1"></script>
+	<script defer src="{% static 'js/site.js' %}?v=20261222-linear2"></script>
 	{% block extra_head %}{% endblock %}
 </head>
 <body class="text-ink-900 dark:text-ink-100 antialiased">
@@ -56,6 +49,7 @@
 	{% url 'posts:series_list' as series_url %}
 
 	<header class="site-header sticky top-0 z-40">
+		{% block header_progress %}{% endblock %}
 		<div class="max-w-7xl mx-auto px-5 sm:px-8 lg:px-10">
 			<div class="site-header-row flex items-center justify-between gap-4 h-[68px]">
 				<a href="{{ index_url }}" class="site-brand" {% if request.path == index_url %}aria-current="page"{% endif %} aria-label="{% translate "TechBlog home" %}">

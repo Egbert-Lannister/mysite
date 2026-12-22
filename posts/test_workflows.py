@@ -561,3 +561,139 @@ class PublicProjectAndSeriesTests(TemporaryMediaTestCase):
         media = ProjectMedia(project=article, file=self.image(), kind="image", section="gallery", title="Invalid")
         with self.assertRaisesMessage(ValidationError, "媒体只能关联"):
             media.full_clean()
+
+    def test_public_pages_use_local_tailwind_and_emit_opengraph_and_code_language_classes(self):
+        article = Post.objects.create(
+            title="Highlighted Article",
+            slug="highlighted-article",
+            description="Crisp summary for social cards",
+            content="Hello world.\n\n```python\ndef add(a, b):\n    return a + b\n```",
+            category="engineering",
+            published=True,
+            date=timezone.now(),
+        )
+        home = self.client.get(reverse("posts:index"))
+        self.assertEqual(home.status_code, 200)
+        self.assertNotContains(home, "cdn.tailwindcss.com")
+        self.assertContains(home, static("css/tailwind.css"))
+        self.assertContains(home, 'property="og:site_name"')
+        self.assertContains(home, 'rel="canonical"')
+
+        detail = self.client.get(article.get_absolute_url())
+        self.assertEqual(detail.status_code, 200)
+        self.assertContains(detail, 'property="og:type" content="article"')
+        self.assertContains(detail, "Crisp summary for social cards")
+        self.assertContains(detail, "min read")
+        self.assertContains(detail, 'id="reading-progress"')
+        self.assertContains(detail, "language-python")
+        self.assertContains(detail, "highlight")
+
+    def test_series_list_uses_constant_queries_and_excludes_projects_from_latest_date(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        older = timezone.now() - timedelta(days=5)
+        newer = timezone.now()
+        for idx in range(6):
+            s = Series.objects.create(title=f"Path {idx}", slug=f"path-{idx}", is_featured=(idx < 3))
+            Post.objects.create(
+                title=f"Entry {idx}",
+                slug=f"entry-{idx}",
+                content="body",
+                category="notes",
+                series=s,
+                series_order=1,
+                published=True,
+                date=older,
+            )
+            Project.objects.create(
+                title=f"Proj {idx}",
+                slug=f"proj-{idx}",
+                content="body",
+                series=s,
+                published=True,
+                date=newer,
+            )
+
+        with CaptureQueriesContext(connection) as series_queries:
+            response = self.client.get(reverse("posts:series_list"))
+        self.assertEqual(response.status_code, 200)
+        self.assertLessEqual(len(series_queries), 4)
+        annotated_first = response.context["series_list"][0]
+        self.assertEqual(annotated_first.post_count, 1)
+        self.assertEqual(annotated_first.latest_post_date, older)
+
+    def test_series_cover_replacement_and_deletion_remove_unreferenced_files(self):
+        series = Series.objects.create(
+            title="Cover Cleanup",
+            slug="cover-cleanup",
+            cover_image=self.image("first-cover.png"),
+        )
+        first_name = series.cover_image.name
+        storage = series.cover_image.storage
+        self.assertTrue(storage.exists(first_name))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            series.cover_image = self.image("second-cover.png")
+            series.save()
+        second_name = series.cover_image.name
+        self.assertFalse(storage.exists(first_name))
+        self.assertTrue(storage.exists(second_name))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            series.delete()
+        self.assertFalse(storage.exists(second_name))
+
+    def test_sitemap_robots_rss_project_links_search_fields_and_custom_404(self):
+        article = Post.objects.create(
+            title="Sitemap Article",
+            slug="sitemap-article",
+            content="Article body",
+            category="research",
+            published=True,
+            date=timezone.now(),
+        )
+        project = Project.objects.create(
+            title="Robotic Planner",
+            slug="robotic-planner",
+            description="Structured robotics demo",
+            content="Overview text",
+            project_tech_stack="PyTorch, CUDA, ROS2",
+            project_method="Diffusion trajectory optimization",
+            project_experiments="Evaluated on BridgeDataV2 benchmark",
+            project_conclusion="Zero-shot transfer succeeded",
+            published=True,
+            date=timezone.now(),
+        )
+        draft = Post.objects.create(
+            title="Hidden Draft",
+            slug="hidden-draft",
+            content="Secret draft",
+            category="notes",
+            published=False,
+            date=timezone.now(),
+        )
+
+        robots = self.client.get("/robots.txt")
+        self.assertEqual(robots.status_code, 200)
+        self.assertContains(robots, "Disallow: /admin/")
+        self.assertContains(robots, "/sitemap.xml")
+
+        sm = self.client.get("/sitemap.xml")
+        self.assertEqual(sm.status_code, 200)
+        self.assertContains(sm, article.get_absolute_url())
+        self.assertContains(sm, project.get_absolute_url())
+        self.assertNotContains(sm, draft.get_absolute_url())
+
+        rss = self.client.get("/rss.xml")
+        self.assertEqual(rss.status_code, 200)
+        self.assertContains(rss, project.get_absolute_url())
+        self.assertNotContains(rss, f"/techblog/post/{project.slug}/")
+
+        for term in ("ROS2", "Diffusion trajectory", "BridgeDataV2", "Zero-shot transfer"):
+            search_page = self.client.get(reverse("posts:search"), {"q": term})
+            self.assertContains(search_page, "Robotic Planner")
+
+        missing = self.client.get("/techblog/post/does-not-exist-anywhere/")
+        self.assertEqual(missing.status_code, 404)
+        self.assertContains(missing, "404 · NOT FOUND", status_code=404)

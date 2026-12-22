@@ -4,11 +4,13 @@ URL configuration for mysite project.
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
+from django.contrib.sitemaps.views import sitemap
 from django.urls import path, include
 from django.views.generic import RedirectView
 from django.views.i18n import set_language
 from django.views.decorators.http import require_POST
 from posts.feeds import LatestPostsFeed
+from posts.sitemaps import SITEMAPS
 from posts import views as posts_views
 from posts import admin_uploads
 
@@ -61,6 +63,8 @@ urlpatterns = [
     # Public site
     path('techblog/language/', require_POST(set_language), name='set_language'),
     path('rss.xml', LatestPostsFeed(), name='rss'),
+    path('sitemap.xml', sitemap, {'sitemaps': SITEMAPS}, name='sitemap'),
+    path('robots.txt', posts_views.robots_txt, name='robots_txt'),
     path('techblog/', include('posts.urls')),
     path('', RedirectView.as_view(url='/techblog/', permanent=True)),
 ]

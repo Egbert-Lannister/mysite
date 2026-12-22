@@ -136,11 +136,16 @@ class Series(models.Model):
 
     @property
     def post_count(self) -> int:
+        annotated = getattr(self, "_post_count", None)
+        if annotated is not None:
+            return int(annotated)
         return self.get_posts().count()
 
     @property
     def latest_post_date(self):
-        latest = self.posts.filter(published=True).order_by("-date").first()
+        if hasattr(self, "_latest_post_date"):
+            return self._latest_post_date
+        latest = self.get_posts().order_by("-date").first()
         return latest.date if latest else None
 
 
@@ -281,6 +286,28 @@ class Post(models.Model):
     @property
     def project_tech_stack_list(self) -> list[str]:
         return [item.strip() for item in self.project_tech_stack.split(",") if item.strip()]
+
+    @property
+    def reading_minutes(self) -> int:
+        import re
+
+        raw = " ".join(
+            part
+            for part in (
+                self.content,
+                self.project_method,
+                self.project_experiments,
+                self.project_conclusion,
+            )
+            if part
+        )
+        cleaned = re.sub(r"<!--[\s\S]*?-->", " ", raw)
+        cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", cleaned)
+        cjk_count = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", cleaned))
+        non_cjk = re.sub(r"[\u3400-\u4dbf\u4e00-\u9fff]", " ", cleaned)
+        word_count = len(re.findall(r"[A-Za-z0-9_]+", non_cjk))
+        minutes = (cjk_count / 360.0) + (word_count / 210.0)
+        return max(1, round(minutes))
 
     def clean(self):
         super().clean()
@@ -541,6 +568,34 @@ def _delete_replaced_project_cover(sender, instance, **kwargs):
 def _delete_deleted_project_cover(sender, instance, **kwargs):
     if instance.project_cover:
         _delete_unreferenced_file(sender, "project_cover", instance.project_cover.storage, instance.project_cover.name)
+
+
+@receiver(pre_save, sender=Series)
+def _remember_old_series_cover(sender, instance, **kwargs):
+    if not instance.pk:
+        instance._old_cover_image_name = ""
+        return
+    previous = (
+        sender._default_manager.filter(pk=instance.pk)
+        .values_list("cover_image", flat=True)
+        .first()
+        or ""
+    )
+    current = instance.cover_image.name if instance.cover_image else ""
+    instance._old_cover_image_name = previous if previous and previous != current else ""
+
+
+@receiver(post_save, sender=Series)
+def _delete_replaced_series_cover(sender, instance, **kwargs):
+    old_name = getattr(instance, "_old_cover_image_name", "")
+    if old_name:
+        _delete_unreferenced_file(sender, "cover_image", instance.cover_image.storage, old_name)
+
+
+@receiver(post_delete, sender=Series)
+def _delete_deleted_series_cover(sender, instance, **kwargs):
+    if instance.cover_image:
+        _delete_unreferenced_file(sender, "cover_image", instance.cover_image.storage, instance.cover_image.name)
 
 
 class UploadDraft(models.Model):

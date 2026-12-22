@@ -18,4 +18,4 @@ class LatestPostsFeed(Feed):
         return item.description or item.title
 
     def item_link(self, item: Post):
-        return reverse("posts:post_detail", args=[item.slug])
+        return item.get_absolute_url()

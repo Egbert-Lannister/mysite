@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "description": "Build tooling for the blog admin's embedded Markdown editor.",
   "scripts": {
+    "build:css": "tailwindcss -c frontend/tailwind.config.cjs -i frontend/tailwind-input.css -o static/css/tailwind.css --minify",
     "build:editor": "vite build --config frontend/vite.config.mjs",
     "dev:editor": "vite build --config frontend/vite.config.mjs --watch"
   },
