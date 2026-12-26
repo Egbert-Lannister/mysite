@@ -8,11 +8,13 @@ parser so it can also be applied immediately before public rendering.
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import posixpath
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import uuid
 import warnings as python_warnings
@@ -21,11 +23,14 @@ import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
+from threading import Lock
 from typing import Any, Iterator, Mapping
 from urllib.parse import unquote, urlsplit
 
 import bleach
 from django.conf import settings
+from django.core.cache import caches
+from django.core.cache.backends.locmem import LocMemCache
 from PIL import Image, UnidentifiedImageError
 
 from .services import ZipBudget, _consume_zip_budget, _extract_member, is_safe_path
@@ -700,6 +705,10 @@ def _rewrite_fragment(html: str, url_map: Mapping[str, str] | None = None) -> st
     return "".join(rewriter.parts).strip()
 
 
+# Bump this when the sanitizer, allow-lists or final rewriting rules change.
+_HTML_POLICY_VERSION = 1
+
+
 def sanitize_project_html(html: str) -> str:
     """Return a repeatable safe HTML fragment for import and public rendering.
 
@@ -722,6 +731,54 @@ def sanitize_project_html(html: str) -> str:
         strip_comments=True,
     )
     return _rewrite_fragment(cleaned)
+
+
+# Four fixed keys in the existing per-process cache, not one key per edit.
+# A slot collision is a miss. Neither the source nor request data is stored.
+_HTML_SLOT_LOCKS = tuple(Lock() for _ in range(4))
+_HTML_SLOT_BYTES = 256 * 1024
+
+
+def render_public_project_html(html: str) -> str:
+    """Reuse only sanitized fragments after the view checked publication."""
+    limit = min(_HTML_SLOT_BYTES, settings.PROJECT_HTML_CACHE_BYTES // len(_HTML_SLOT_LOCKS))
+    if not html or len(html) > limit:
+        return sanitize_project_html(html)
+    source = html.encode("utf-8")
+    if len(source) > limit:
+        return sanitize_project_html(html)
+    digest = hashlib.sha256(source).digest()
+    del source
+    signature = (_HTML_POLICY_VERSION, bleach.__version__, sys.version_info[:3], digest)
+    slot = digest[0] % len(_HTML_SLOT_LOCKS)
+    key = f"project-html:clean:{slot}"
+    try:
+        cache = caches["default"]
+    except Exception:
+        return sanitize_project_html(html)
+    if not isinstance(cache, LocMemCache):
+        return sanitize_project_html(html)
+
+    # Only the local worker shares this lock and its cached bytes. Other
+    # workers independently verify the actual input, including media URLs.
+    with _HTML_SLOT_LOCKS[slot]:
+        try:
+            entry = cache.get(key)
+            if entry is not None and entry[0] == signature and len(entry[1]) <= limit:
+                return entry[1].decode("utf-8")
+        except Exception:
+            # A cache failure must not allow the raw HTML through.
+            return sanitize_project_html(html)
+
+        cleaned = sanitize_project_html(html)
+        if len(cleaned) <= limit:
+            payload = cleaned.encode("utf-8")
+            if len(payload) <= limit:
+                try:
+                    cache.set(key, (signature, payload), timeout=24 * 60 * 60)
+                except Exception:
+                    pass  # The sanitized response is still usable.
+        return cleaned
 
 
 def rewrite_html_asset_urls(html: str, url_map: Mapping[str, str]) -> str:

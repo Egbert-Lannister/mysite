@@ -454,6 +454,62 @@ class ProjectWorkflowTests(TemporaryMediaTestCase):
 
 
 class PublicProjectAndSeriesTests(TemporaryMediaTestCase):
+    def test_article_loads_math_assets_only_for_renderable_content(self):
+        post = Post.objects.create(
+            title="Shell examples", category="notes", date=timezone.now(),
+            content="Use `$HOME`.\n\n```sh\necho $USER\n```",
+        )
+        page = self.client.get(post.get_absolute_url())
+        self.assertNotContains(page, "vendor/katex/")
+        self.assertContains(page, static("js/article.js"))
+        self.assertContains(page, static("vendor/qrcodejs/qrcode.min.js"))
+
+        post.content += "\n\nInline $x^2$ and display $$y$$."
+        post.save()
+        page = self.client.get(post.get_absolute_url())
+        for asset in ("katex.min.css", "katex.min.js", "contrib/auto-render.min.js"):
+            self.assertContains(page, static(f"vendor/katex/{asset}"), count=1)
+
+    def test_project_math_assets_cover_late_sections_and_html_entities(self):
+        project = Project.objects.create(title="Report", content="Overview", date=timezone.now())
+        page = self.client.get(project.get_absolute_url())
+        self.assertNotContains(page, "vendor/katex/")
+        self.assertContains(page, static("js/article.js"))
+        project.project_conclusion = "Conclusion with $x$."
+        project.save()
+        self.assertContains(self.client.get(project.get_absolute_url()), static("vendor/katex/katex.min.js"))
+
+        project.project_content_mode = "html"
+        project.content = "<p>Plain HTML</p>"
+        project.save()
+        self.assertNotContains(self.client.get(project.get_absolute_url()), "vendor/katex/")
+        project.content = "<p>&#92;(a+b&#92;)</p>"
+        project.save()
+        self.assertContains(self.client.get(project.get_absolute_url()), static("vendor/katex/katex.min.js"))
+
+    def test_series_and_article_keep_tags_in_assignment_order(self):
+        series = Series.objects.create(title="Reading", slug="reading")
+        article = Post.objects.create(
+            title="Tagged", slug="tagged", category="notes", series=series, series_order=1,
+            content="Body", date=timezone.now(),
+        )
+        other = Post.objects.create(
+            title="Other", slug="other", category="notes", series=series,
+            content="Body", date=timezone.now(),
+        )
+        # Create the shared tag first, then assign it last on this article.
+        other.tags.add("shared")
+        article.tags.add("recent")
+        article.tags.add("shared")
+
+        self.assertContains(self.client.get(reverse("posts:notes_list")), "#shared", count=2)
+        for item in (series, article):
+            with self.subTest(item=item.slug):
+                response = self.client.get(item.get_absolute_url())
+                self.assertContains(response, "#recent", count=1)
+                self.assertContains(response, "#shared")
+                self.assertLess(response.content.index(b"#recent"), response.content.index(b"#shared"))
+
     def test_article_navigation_stays_in_its_category_even_with_a_series(self):
         series = Series.objects.create(title='Reading path', slug='reading-path')
         for category, label in [('engineering', 'Engineering'), ('research', 'Research'), ('notes', 'Notes')]:

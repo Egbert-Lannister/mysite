@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import mimetypes
 import os
 import re
@@ -7,7 +8,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from functools import wraps
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import unquote, urlencode, urlsplit
 
@@ -16,9 +17,11 @@ from django.contrib import admin as django_admin
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files import File
-from django.db import IntegrityError, transaction
-from django.shortcuts import redirect, render
+from django.db import IntegrityError, connections, transaction
+from django.db.models import Func, TextField, Value
+from django.db.models.fields.json import KT
 from django.http import FileResponse, Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.text import slugify
@@ -303,23 +306,35 @@ def _ensure_upload_draft(request, key, data):
     return row
 
 
-def _persist_upload_draft(request, key, data, *, touch=False):
+def _next_draft_revision(previous):
+    # Consecutive saves can observe the same wall-clock tick. The conditional
+    # UPDATE must always invalidate the version read by competing writers.
+    return max(timezone.now(), previous + timedelta(microseconds=1))
+
+
+def _persist_upload_draft(request, key, data, *, expected, updated_at):
     """Update an existing owner draft row; never recreate a saved/deleted draft."""
     if not isinstance(data, dict) or not request.user.is_authenticated:
         return 0
     token = str(data.get("editor_token") or "")
     if not token:
         return 0
-    updated = UploadDraft.objects.filter(
-        token=token, owner_id=request.user.pk, kind=_draft_kind(key),
+    return _upload_draft_queryset(request, key).filter(
+        token=token, updated_at=expected,
     ).update(
         title=_draft_title(data, key),
         data=data,
-        updated_at=timezone.now(),
+        updated_at=updated_at,
     )
-    if touch:
-        _touch_staging(data)
-    return updated
+
+
+def _renew_draft_session(request):
+    # Keep long editing sessions alive, without serializing the full session
+    # for every image and every live preview. Normal saves still renew it.
+    now = int(time.time())
+    interval = min(300, request.session.get_expiry_age() // 4)
+    if request.session.modified or now - request.session.get("_draft_activity", 0) >= interval:
+        request.session["_draft_activity"] = now
 
 
 def _put_draft_in_session(request, key, data, *, make_current=False):
@@ -332,9 +347,10 @@ def _put_draft_in_session(request, key, data, *, make_current=False):
     drafts.pop(token, None)
     drafts[token] = data
     request.session[key + "_drafts"] = drafts
-    if make_current or not request.session.get(key):
+    current = request.session.get(key)
+    if make_current or not current or current.get("editor_token") == token:
         request.session[key] = data
-    request.session.modified = True
+    _renew_draft_session(request)
 
 
 def _drafts(request, key):
@@ -346,35 +362,32 @@ def _drafts(request, key):
     return drafts
 
 
-def _draft_for_token(request, key, token):
+def _draft_row(request, key, token):
+    """Use the owner's latest row even when a tab has a stale session copy."""
     if not token:
         return None
-    drafts = request.session.get(key + "_drafts") or {}
-    if isinstance(drafts, dict):
-        data = drafts.get(token)
-        if data is not None:
-            current = request.session.get(key)
-            if isinstance(current, dict) and current.get("editor_token") == token:
-                # Keep the "current draft" pointer and drafts copy on the same
-                # object so autosave mutations are not lost by _drafts() merging
-                # a stale current copy back over the drafts entry.
-                request.session[key] = data
-                request.session.modified = True
-            if _ensure_upload_draft(request, key, data) is None:
-                return None
-            return data
-    current = request.session.get(key)
-    if isinstance(current, dict) and current.get("editor_token") == token:
-        if _ensure_upload_draft(request, key, current) is None:
-            return None
-        return current
-    row = _upload_draft_queryset(request, key).filter(token=token).first()
+    if token not in _persisted_tokens(request, key):
+        drafts = request.session.get(key + "_drafts")
+        data = drafts.get(token) if isinstance(drafts, dict) else None
+        if isinstance(data, dict) and not data.get("editor_token"):
+            data = {**data, "editor_token": token}
+        if not data:
+            data = request.session.get(key)
+        if isinstance(data, dict) and data.get("editor_token") == token:
+            return _ensure_upload_draft(request, key, data)
+    return _upload_draft_queryset(request, key).filter(token=token).first()
+
+
+def _draft_for_token(request, key, token):
+    row = _draft_row(request, key, token)
     if row is None:
         return None
     data = _data_from_upload_draft(row)
-    _remember_persisted_token(request, key, token)
-    _put_draft_in_session(request, key, data, make_current=not request.session.get(key))
-    _touch_staging(data)
+    if token not in _persisted_tokens(request, key):
+        _remember_persisted_token(request, key, token)
+        _put_draft_in_session(request, key, data)
+    else:
+        _renew_draft_session(request)
     return data
 
 
@@ -395,50 +408,39 @@ def _new_draft(request, key, data):
     request.session[key] = data
     request.session.modified = True
     _ensure_upload_draft(request, key, data)
-    _persist_upload_draft(request, key, data)
+    _renew_draft_session(request)
     _enforce_draft_limit(request, key, keep_tokens={token})
     _touch_staging(data)
 
 
 def _load_draft(request, key):
-    drafts = _drafts(request, key)
     token = request.POST.get("editor_token") if request.method == "POST" else request.GET.get("draft")
     if request.method == "POST" and not token:
         return None
     # The form and URL must identify the same draft.
     if token and request.GET.get("draft") and request.GET["draft"] != token:
         return None
-    data = None
+    current = request.session.get(key)
+    if current and not current.get("editor_token"):
+        current["editor_token"] = uuid.uuid4().hex
     if token:
-        data = drafts.get(token)
-        if data is None:
-            row = _upload_draft_queryset(request, key).filter(token=token).first()
-            if row is not None:
-                data = _data_from_upload_draft(row)
-                _touch_staging(data)
+        row = _draft_row(request, key, token)
+    elif current:
+        row = _draft_row(request, key, current["editor_token"])
     else:
-        data = request.session.get(key)
-        if not data:
-            row = _upload_draft_queryset(request, key).order_by("-updated_at", "-id").first()
-            if row is not None:
-                data = _data_from_upload_draft(row)
-                _touch_staging(data)
-    if data:
-        data_token = data.get("editor_token")
-        if not data_token and token:
-            data_token = token
-            data["editor_token"] = data_token
-        if data_token:
-            if _ensure_upload_draft(request, key, data) is None:
-                return None
-            drafts.pop(data_token, None)
-            drafts[data_token] = data
-            request.session[key + "_drafts"] = drafts
-        request.session[key] = data
-        request.session.modified = True
-        _touch_staging(data)
-        request._active_upload_draft = (key, data_token)
-    return data
+        row = _upload_draft_queryset(request, key).order_by("-updated_at", "-id").first()
+    if row is None:
+        return None
+    data = _data_from_upload_draft(row)
+    _remember_persisted_token(request, key, row.token)
+    drafts = request.session.get(key + "_drafts") or {}
+    if request.method == "POST" or current != data or drafts.get(row.token) != data:
+        _put_draft_in_session(request, key, data, make_current=True)
+    else:
+        _renew_draft_session(request)
+    _touch_staging(data)
+    # Opening another tab must not invalidate an unload save from this one.
+    return data, row.updated_at
 
 
 def _draft_url(route, data):
@@ -503,6 +505,14 @@ def _cleanup_session(request, key):
     _discard_draft(request, key, request.POST.get("editor_token", ""))
 
 
+def _draft_summary_field(queryset, name):
+    # SQLite's KT turns JSON null into the string "null". Extract these scalar
+    # keys directly so a missing title falls back but a literal "null" survives.
+    if connections[queryset.db].vendor == "sqlite":
+        return Func("data", Value(f"$.{name}"), function="JSON_EXTRACT", output_field=TextField())
+    return KT(f"data__{name}")
+
+
 def _draft_summaries(request, key):
     if not request.user.is_authenticated:
         return []
@@ -511,35 +521,48 @@ def _draft_summaries(request, key):
     keep_tokens = set(drafts.keys()) if isinstance(drafts, dict) else set()
     if current:
         keep_tokens.add(current)
-    _enforce_draft_limit(request, key, keep_tokens=keep_tokens)
-    rows = list(_upload_draft_queryset(request, key).order_by("-updated_at", "-id"))
+    # Project only display fields from the JSON payload, which can include the
+    # entire article, HTML and media manifest. Reuse this ordered snapshot for eviction.
+    queryset = _upload_draft_queryset(request, key)
+    rows = list(
+        queryset.only("token", "title", "updated_at")
+        .annotate(
+            draft_title=_draft_summary_field(queryset, "title"),
+            draft_mode=_draft_summary_field(queryset, "mode"),
+        )
+        .order_by("-updated_at", "-id")
+    )
+    evicted = _enforce_draft_limit(request, key, keep_tokens=keep_tokens, rows=rows)
     current = (request.session.get(key) or {}).get("editor_token")
     route = "admin_upload_preview" if key == ARTICLE_SESSION_KEY else "admin_project_upload_preview"
+    url = reverse(route)
     summaries = []
     for row in rows:
-        data = row.data if isinstance(row.data, dict) else {}
-        title = str(data.get("title") or "").strip() or row.title or _draft_title(data, key)
+        if row.token in evicted:
+            continue
+        title = str(row.draft_title or "").strip() or row.title or _draft_title({}, key)
         summaries.append({
             "token": row.token,
             "title": title[:255],
-            "url": reverse(route) + "?" + urlencode({"draft": row.token}),
+            "url": url + "?" + urlencode({"draft": row.token}),
             "is_current": row.token == current,
-            "mode": data.get("mode", ""),
+            "mode": row.draft_mode or "",
             "updated_at": row.updated_at,
         })
     return summaries
 
 
-def _enforce_draft_limit(request, key, keep_tokens=None):
+def _enforce_draft_limit(request, key, keep_tokens=None, *, rows=None):
     """Delete the oldest DB drafts beyond the per-user/per-kind limit and clean staging."""
     if not request.user.is_authenticated:
-        return []
+        return set()
     limit = _max_session_drafts()
-    rows = list(
-        _upload_draft_queryset(request, key).order_by("-updated_at", "-id")
-    )
+    if rows is None:
+        rows = list(
+            _upload_draft_queryset(request, key).only("token").order_by("-updated_at", "-id")
+        )
     if len(rows) <= limit:
-        return []
+        return set()
     keep = {token for token in (keep_tokens or ()) if token}
     kept_tokens = set()
     for row in rows:
@@ -550,24 +573,18 @@ def _enforce_draft_limit(request, key, keep_tokens=None):
             break
         kept_tokens.add(row.token)
     evicted = [row for row in rows if row.token not in kept_tokens]
-    if not evicted:
-        return []
-
     staging_values = []
     drafts = request.session.get(key + "_drafts")
     if not isinstance(drafts, dict):
         drafts = {}
     evicted_tokens = {row.token for row in evicted}
-    for row in evicted:
-        data = row.data if isinstance(row.data, dict) else {}
-        value = data.get("staging_dir", "")
-        if value:
-            staging_values.append(value)
+    # UploadDraft's post_delete receiver cleans the persisted staging directory.
+    # The session may still reference a different one.
     for token in evicted_tokens:
         session_data = drafts.pop(token, None)
         if isinstance(session_data, dict) and session_data.get("staging_dir"):
             staging_values.append(session_data["staging_dir"])
-    UploadDraft.objects.filter(pk__in=[row.pk for row in evicted]).delete()
+    _upload_draft_queryset(request, key).filter(pk__in=[row.pk for row in evicted]).delete()
 
     if drafts:
         request.session[key + "_drafts"] = drafts
@@ -584,7 +601,7 @@ def _enforce_draft_limit(request, key, keep_tokens=None):
     request.session.modified = True
     for value in dict.fromkeys(staging_values):
         _remove_staging_dir(value)
-    return sorted(evicted_tokens)
+    return evicted_tokens
 
 
 def _asset_path(data, relative_path):
@@ -992,9 +1009,10 @@ def _draft_inline_image_upload(request, key):
     if request.method != "POST":
         return JsonResponse({"ok": False, "error": "仅支持 POST 上传图片"}, status=405)
     token = str(request.POST.get("editor_token") or "").strip()
-    data = _draft_for_token(request, key, token) if token else None
-    if data is None:
+    row = _draft_row(request, key, token)
+    if row is None:
         return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
+    data = _data_from_upload_draft(row)
     if key == PROJECT_SESSION_KEY and data.get("mode") == "project_html":
         return JsonResponse(
             {"ok": False, "error": "HTML 项目不支持插入 Markdown 图片"}, status=400,
@@ -1007,22 +1025,36 @@ def _draft_inline_image_upload(request, key):
         relative, filename = _write_upload(
             data, upload, "inline", project=(key == PROJECT_SESSION_KEY),
         )
-        data.setdefault("assets", []).append({
-            "path": relative, "filename": filename, "kind": "image",
-        })
-        data["image_count"] = sum(
-            1 for asset in data.get("assets", [])
-            if isinstance(asset, dict) and asset.get("kind") == "image"
-        )
-        request.session.modified = True
-        if not _persist_upload_draft(request, key, data, touch=True):
-            try:
-                _asset_path(data, relative).unlink(missing_ok=True)
-            except (KeyError, ValueError, OSError):
-                pass
-            return JsonResponse(
-                {"ok": False, "error": "草稿已失效，请重新打开编辑页"}, status=409,
+        staging = data["staging_dir"]
+        saved = False
+        for attempt in range(2):
+            if attempt:
+                # An autosave may have landed while the file was being written.
+                # Append only our new asset to the latest draft in the same directory.
+                row = _draft_row(request, key, token)
+                if row is None or row.data.get("staging_dir") not in ("", None, staging):
+                    break
+                data = _data_from_upload_draft(row)
+                data["staging_dir"] = staging
+            data.setdefault("assets", []).append({
+                "path": relative, "filename": filename, "kind": "image",
+            })
+            data["image_count"] = sum(
+                1 for asset in data["assets"]
+                if isinstance(asset, dict) and asset.get("kind") == "image"
             )
+            revision = _next_draft_revision(row.updated_at)
+            saved = _persist_upload_draft(request, key, data, expected=row.updated_at, updated_at=revision)
+            if saved:
+                break
+        if not saved:
+            _remove_draft_asset(data, relative)
+            return JsonResponse(
+                {"ok": False, "error": "草稿已更新或失效，请重试上传"}, status=409,
+            )
+        _remember_persisted_token(request, key, token)
+        _put_draft_in_session(request, key, data)
+        _touch_staging(data)
     except ValueError as exc:
         return JsonResponse({"ok": False, "error": str(exc)}, status=400)
     except OSError as exc:
@@ -1033,6 +1065,8 @@ def _draft_inline_image_upload(request, key):
     payload.update({
         "preview_url": preview_url,
         "preview_markdown": f"![{preview_alt}]({preview_url})",
+        "previous_revision": row.updated_at.isoformat(),
+        "updated_at": revision.isoformat(),
     })
     return JsonResponse(payload)
 
@@ -1185,45 +1219,100 @@ _AUTOSAVE_STRUCTURED_FIELDS = (
 )
 
 
-def _autosave_full_form(request, fields):
-    return request.POST.get("_autosave_full") == "1" or all(
-        field in request.POST for field in fields
+_MEDIA_FIELDS = ("title", "description", "group_name", "section", "order", "include")
+_MARKDOWN_FIELDS = ("content", "project_method", "project_experiments", "project_conclusion")
+
+
+def _autosave_targets(data, key, *, include_media=True):
+    """Map editable form names to their locations in the current draft only."""
+    if key == ARTICLE_SESSION_KEY:
+        fields = (*_AUTOSAVE_ARTICLE_FIELDS, "series")
+    elif data.get("mode") == "project_html":
+        fields = (*_AUTOSAVE_HTML_FIELDS, "project_featured")
+    else:
+        fields = (*_AUTOSAVE_STRUCTURED_FIELDS, "project_featured", "meta_series", "meta_series_order")
+    targets = {field: (data, field) for field in fields}
+    if include_media and key == PROJECT_SESSION_KEY and data.get("mode") != "project_html":
+        for item in data.get("project_media", []):
+            for field in _MEDIA_FIELDS:
+                targets[f"media_{item['id']}_{field}"] = (item, field)
+    return targets
+
+
+def _autosave_value(container, field):
+    value = container.get(field)
+    if field in ("project_featured", "include"):
+        return "1" if value else "0"
+    return "" if value is None else str(value).strip().replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _autosave_patch(request, key, row, data, media_names):
+    """Check the submitted revision before applying a sparse, explicit patch."""
+    targets = _autosave_targets(data, key, include_media=bool(media_names))
+    names = targets.keys() & request.POST.keys()
+    # Removed media cannot be silently acknowledged as saved.
+    if media_names - targets.keys():
+        return JsonResponse({"ok": False, "error": "暂存素材已变更，请核对草稿"}, status=409)
+    if request.POST["_autosave_revision"] != row.updated_at.isoformat():
+        # Only expose fields involved in this edit, never the staging path,
+        # other metadata or the full Markdown for a title-only change.
+        current = {name: _autosave_value(*targets[name]) for name in names}
+        # An unload beacon cannot negotiate a retry. If a pending request
+        # landed first, its exact field values can serve as the new baseline.
+        try:
+            previous = json.loads(request.POST.get("_autosave_previous", "null"))
+        except ValueError:
+            previous = None
+        if not isinstance(previous, dict) or previous != current:
+            return JsonResponse({
+                "ok": False, "updated_at": row.updated_at.isoformat(), "values": current,
+                "error": "草稿已更新，请核对更改",
+            }, status=409)
+
+    for name in names:
+        container, field = targets[name]
+        value = request.POST[name].strip()
+        if field in ("project_featured", "include"):
+            value = value != "0"
+        elif field in _MARKDOWN_FIELDS:
+            value = _normalize_draft_asset_urls(value, key, row.token)
+        container[field] = value
+        if container is not data:
+            container["errors"] = []
+    return None
+
+
+def _legacy_autosave(request, key, data):
+    # Older pages send successful controls only. Missing checkboxes mean
+    # "off" for a full form, but "leave untouched" for a partial request.
+    article = key == ARTICLE_SESSION_KEY
+    html = data.get("mode") == "project_html"
+    fields = _AUTOSAVE_ARTICLE_FIELDS if article else (
+        _AUTOSAVE_HTML_FIELDS if html else _AUTOSAVE_STRUCTURED_FIELDS
     )
+    full = request.POST.get("_autosave_full") == "1" or all(name in request.POST for name in fields)
+    for name, (container, field) in _autosave_targets(data, key).items():
+        if field in ("project_featured", "include"):
+            if full or name in request.POST or name + "_present" in request.POST:
+                container[field] = name in request.POST
+        elif name in request.POST or (full and name in fields):
+            value = request.POST.get(name, "")
+            if field != "series":
+                value = value.strip()
+            if field in _MARKDOWN_FIELDS:
+                value = _normalize_draft_asset_urls(value, key, data["editor_token"])
+            container[field] = value
+    if not article and not html:
+        for item in data.get("project_media", []):
+            item["errors"] = []
 
 
-def _autosave_sync_fields(data, fields, request, *, full):
-    if full:
-        _sync_fields(data, fields, request)
-        return
-    for field in fields:
-        if field in request.POST:
-            data[field] = request.POST.get(field, "").strip()
-    if "project_featured" in request.POST or "project_featured_present" in request.POST:
-        data["project_featured"] = "project_featured" in request.POST
-    request.session.modified = True
-
-
-def _autosave_sync_media(data, request, *, full):
-    if full:
-        _sync_media(data, request)
-        return
-    for item in data.get("project_media", []):
-        prefix = f"media_{item['id']}_"
-        for field in ("title", "description", "group_name", "section", "order"):
-            if prefix + field in request.POST:
-                item[field] = request.POST[prefix + field].strip()
-        if prefix + "include" in request.POST:
-            item["include"] = True
-        item["errors"] = []
-    request.session.modified = True
-
-
-def _autosave_json(data, key):
-    now = timezone.now()
+def _autosave_json(data, key, now, *, rebased):
     return JsonResponse({
         "ok": True,
         "saved_at": timezone.localtime(now).strftime("%H:%M:%S"),
         "updated_at": now.isoformat(),
+        "rebased": rebased,
         "title": _draft_title(data, key),
         "editor_token": data.get("editor_token", ""),
     })
@@ -1303,17 +1392,24 @@ def _describe_project_series(data):
     }
 
 
-def _stage_cover(data, upload):
+def _remove_draft_asset(data, path):
+    try:
+        _asset_path(data, path).unlink(missing_ok=True)
+    except (KeyError, ValueError, OSError):
+        pass
+
+
+def _stage_cover(data, upload, removed_paths=None):
     relative, filename = _write_upload(data, upload, "project_cover")
     previous = data.get("project_cover")
     data["project_cover"] = {"path": relative, "filename": filename}
     referenced = {item.get("path") for item in data.get("project_media", [])}
     referenced.update(item.get("path") for item in data.get("assets", []))
     if previous and previous.get("path") != relative and previous.get("path") not in referenced:
-        try:
-            _asset_path(data, previous["path"]).unlink(missing_ok=True)
-        except (KeyError, ValueError, OSError):
-            pass
+        if removed_paths is None:
+            _remove_draft_asset(data, previous["path"])
+        else:
+            removed_paths.append(previous["path"])
 
 
 def _stage_new_media(data, uploads, section, group):
@@ -1459,7 +1555,6 @@ def admin_upload(request):
     context = _base_context(request, "上传文章")
     context.update({
         "error": error,
-        "has_draft": bool(session_drafts),
         "session_drafts": session_drafts,
     })
     return render(request, "admin/upload.html", context, status=400 if error else 200)
@@ -1478,33 +1573,55 @@ def admin_upload_blank(request):
     return _draft_redirect("admin_upload_preview", data)
 
 
-def _persist_loaded_draft(view_func):
-    """Persist the draft selected by a preview request before returning its response."""
-    @wraps(view_func)
-    def _wrapped(request, *args, **kwargs):
-        request._active_upload_draft = None
-        response = view_func(request, *args, **kwargs)
-        marker = getattr(request, "_active_upload_draft", None)
-        if marker:
-            key, token = marker
-            drafts = request.session.get(key + "_drafts") or {}
-            data = drafts.get(token) if isinstance(drafts, dict) else None
-            if data is None:
-                current = request.session.get(key)
-                if isinstance(current, dict) and current.get("editor_token") == token:
-                    data = current
-            if data is not None:
-                _persist_upload_draft(request, key, data)
-        return response
-    return _wrapped
+def _draft_conflict(request, key, data):
+    # A normal form submission navigates away from the editor. Keep the user's
+    # text available for recovery without rendering any submitted HTML.
+    parts = ["草稿已在其他页面更新，本次操作未执行。请先复制需要保留的内容，再重新打开草稿核对。"]
+    for name in _autosave_targets(data, key):
+        if name in request.POST:
+            parts.append(f"{name}\n{request.POST[name]}")
+    return HttpResponse("\n\n".join(parts), content_type="text/plain; charset=utf-8", status=409)
 
 
-@_persist_loaded_draft
+def _edit_draft(request, key, editor):
+    loaded = _load_draft(request, key)
+    if loaded is None:
+        if request.method == "POST" or request.GET.get("draft"):
+            return _expired_draft()
+        return editor(request, None)
+    data, expected = loaded
+    request.autosave_revision = expected.isoformat()
+    if request.method != "POST":
+        return editor(request, data)
+
+    # Older forms predate the hidden revision. Always guard the interval
+    # between loading the row and publishing, including for those forms.
+    if request.POST.get("_draft_revision", request.autosave_revision) != request.autosave_revision:
+        return _draft_conflict(request, key, data)
+    token = data["editor_token"]
+    revision = _next_draft_revision(expected)
+    request._removed_draft_assets = []
+    with transaction.atomic():
+        # Claim the exact snapshot before changing media or creating a Post.
+        # Successful publication deletes the draft instead of writing it back.
+        snapshot = _upload_draft_queryset(request, key).filter(token=token, updated_at=expected)
+        if not snapshot.update(updated_at=revision):
+            return _draft_conflict(request, key, data)
+        request.autosave_revision = revision.isoformat()
+        response = editor(request, data)
+        if token in (request.session.get(key + "_drafts") or {}):
+            _persist_upload_draft(request, key, data, expected=revision, updated_at=revision)
+    for path in request._removed_draft_assets:
+        _remove_draft_asset(data, path)
+    return response
+
+
 def admin_upload_preview(request):
     _require(request, "posts.add_post")
-    data = _load_draft(request, ARTICLE_SESSION_KEY)
-    if not data and (request.method == "POST" or request.GET.get("draft")):
-        return _expired_draft()
+    return _edit_draft(request, ARTICLE_SESSION_KEY, _article_editor)
+
+
+def _article_editor(request, data):
     if not data:
         messages.error(request, "没有待预览的文章，请先上传文件或新建空白文章。")
         return redirect("admin_upload")
@@ -1603,7 +1720,6 @@ def admin_project_upload(request):
     context = _base_context(request, "上传项目")
     context.update({
         "error": error,
-        "has_draft": bool(session_drafts),
         "session_drafts": session_drafts,
     })
     return render(request, "admin/project_upload.html", context, status=400 if error else 200)
@@ -1682,12 +1798,12 @@ def _admin_html_project_preview(request, data):
     return _render_project_editor(request, data, form, status=400 if form.errors else 200)
 
 
-@_persist_loaded_draft
 def admin_project_upload_preview(request):
     _require(request, "posts.add_project")
-    data = _load_draft(request, PROJECT_SESSION_KEY)
-    if not data and (request.method == "POST" or request.GET.get("draft")):
-        return _expired_draft()
+    return _edit_draft(request, PROJECT_SESSION_KEY, _project_editor)
+
+
+def _project_editor(request, data):
     if not data:
         messages.error(request, "没有待预览的项目，请先上传项目文件或新建空白项目。")
         return redirect("admin_project_upload")
@@ -1715,7 +1831,7 @@ def admin_project_upload_preview(request):
         cover = form.cleaned_data.get("project_cover")
         if cover:
             try:
-                _stage_cover(data, cover)
+                _stage_cover(data, cover, request._removed_draft_assets)
             except (ValueError, OSError) as exc:
                 form.add_error("project_cover", f"封面暂存失败：{exc}")
                 form_valid = False
@@ -1731,10 +1847,7 @@ def admin_project_upload_preview(request):
             for item in removed:
                 path = item.get("path")
                 if path and path not in still_referenced:
-                    try:
-                        _asset_path(data, path).unlink(missing_ok=True)
-                    except (KeyError, ValueError, OSError):
-                        pass
+                    request._removed_draft_assets.append(path)
             request.session.modified = True
             return _draft_redirect("admin_project_upload_preview", data)
         if action.startswith("cover_media:"):
@@ -1914,51 +2027,61 @@ def admin_project_upload_preview(request):
     return _render_project_editor(request, data, form, status=400 if form.errors else 200)
 
 
-def admin_upload_autosave(request):
-    """Persist article editor fields without validating or saving/publishing a Post."""
-    _require(request, "posts.add_post")
+def _autosave(request, key):
     if request.method != "POST":
         return JsonResponse({"ok": False, "error": "仅支持 POST 自动保存"}, status=405)
-    token = str(request.POST.get("editor_token") or "").strip()
-    data = _draft_for_token(request, ARTICLE_SESSION_KEY, token) if token else None
-    if data is None:
-        return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
-    fields = _AUTOSAVE_ARTICLE_FIELDS
-    full = _autosave_full_form(request, fields)
-    _autosave_sync_fields(data, fields, request, full=full)
-    data["content"] = _normalize_draft_asset_urls(data.get("content", ""), ARTICLE_SESSION_KEY, token)
-    if "series" in request.POST:
-        data["series"] = request.POST.get("series", "")
-    if not _persist_upload_draft(request, ARTICLE_SESSION_KEY, data, touch=True):
-        return JsonResponse({"ok": False, "error": "草稿已失效，请重新打开"}, status=409)
-    return _autosave_json(data, ARTICLE_SESSION_KEY)
+    token = request.POST.get("editor_token", "").strip()
+    versioned = "_autosave_revision" in request.POST
+    media_names = {name for name in request.POST if name.startswith("media_")}
+    for _ in range(2):
+        row = _draft_row(request, key, token)
+        if row is None:
+            return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
+        data = _data_from_upload_draft(row)
+        if (media_names or not versioned) and "project_media" in data and data.get("mode") != "project_html":
+            # Keep the original row intact for the no-change check.
+            data["project_media"] = [dict(item) for item in data["project_media"]]
+        if versioned:
+            conflict = _autosave_patch(request, key, row, data, media_names)
+            if conflict is not None:
+                return conflict
+        else:
+            _legacy_autosave(request, key, data)
+
+        changed = data != row.data
+        revision = row.updated_at
+        if changed:
+            revision = _next_draft_revision(row.updated_at)
+            if not _persist_upload_draft(request, key, data, expected=row.updated_at, updated_at=revision):
+                # Concurrent write or deletion between SELECT and UPDATE.
+                continue
+        elif "_autosave_previous" in request.POST:
+            # A revert during an in-flight save must invalidate the older
+            # request even if the revert arrives before it.
+            revision = _next_draft_revision(row.updated_at)
+            snapshot = _upload_draft_queryset(request, key).filter(pk=row.pk, updated_at=row.updated_at)
+            if not snapshot.update(updated_at=revision):
+                continue
+        _remember_persisted_token(request, key, token)
+        drafts = request.session.get(key + "_drafts") or {}
+        if changed or drafts.get(token) != data:
+            _put_draft_in_session(request, key, data)
+        else:
+            _renew_draft_session(request)
+        _touch_staging(data)
+        rebased = versioned and request.POST["_autosave_revision"] != row.updated_at.isoformat()
+        return _autosave_json(data, key, revision, rebased=rebased)
+    return JsonResponse({"ok": False, "error": "草稿正在更新，请稍后重试"}, status=503)
+
+
+def admin_upload_autosave(request):
+    _require(request, "posts.add_post")
+    return _autosave(request, ARTICLE_SESSION_KEY)
 
 
 def admin_project_upload_autosave(request):
-    """Persist project editor metadata/media fields without saving/publishing a Post."""
     _require(request, "posts.add_project")
-    if request.method != "POST":
-        return JsonResponse({"ok": False, "error": "仅支持 POST 自动保存"}, status=405)
-    token = str(request.POST.get("editor_token") or "").strip()
-    data = _draft_for_token(request, PROJECT_SESSION_KEY, token) if token else None
-    if data is None:
-        return JsonResponse({"ok": False, "error": "草稿不存在或已失效"}, status=404)
-    if data.get("mode") == "project_html":
-        fields = _AUTOSAVE_HTML_FIELDS
-        full = _autosave_full_form(request, fields)
-        _autosave_sync_fields(data, fields, request, full=full)
-    else:
-        data.setdefault("project_media", [])
-        fields = _AUTOSAVE_STRUCTURED_FIELDS
-        full = _autosave_full_form(request, fields)
-        _autosave_sync_fields(data, fields, request, full=full)
-        for md_field in ("content", "project_method", "project_experiments", "project_conclusion"):
-            data[md_field] = _normalize_draft_asset_urls(data.get(md_field, ""), PROJECT_SESSION_KEY, token)
-        _autosave_sync_media(data, request, full=full)
-        _sync_project_series(data, request)
-    if not _persist_upload_draft(request, PROJECT_SESSION_KEY, data, touch=True):
-        return JsonResponse({"ok": False, "error": "草稿已失效，请重新打开"}, status=409)
-    return _autosave_json(data, PROJECT_SESSION_KEY)
+    return _autosave(request, PROJECT_SESSION_KEY)
 
 
 def admin_upload_inline_image(request):

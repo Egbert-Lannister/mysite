@@ -345,7 +345,7 @@ class AtomicEditorMountTests(AtomicEditorUploadBase):
             reverse("admin_upload_preview") + f"?draft={article_token}"
         )
         self.assertEqual(article_page.status_code, 200)
-        self.assertContains(article_page, "admin/atomic-editor/atomic-editor.js")
+        self.assertContains(article_page, static("admin/atomic-editor/atomic-editor.js"))
         self.assertContains(article_page, 'data-atomic-editor-form')
         self.assertContains(article_page, reverse("admin_upload_inline_image"))
 
@@ -354,7 +354,7 @@ class AtomicEditorMountTests(AtomicEditorUploadBase):
             reverse("admin_project_upload_preview") + f"?draft={project_token}"
         )
         self.assertEqual(project_page.status_code, 200)
-        self.assertContains(project_page, "admin/atomic-editor/atomic-editor.js")
+        self.assertContains(project_page, static("admin/atomic-editor/atomic-editor.js"))
         self.assertContains(project_page, reverse("admin_project_upload_inline_image"))
         self.assertContains(project_page, 'data-atomic-editor-form')
 
@@ -370,7 +370,7 @@ class AtomicEditorMountTests(AtomicEditorUploadBase):
         )
         page = self.client.get(reverse("admin:posts_post_change", args=[post.pk]))
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "admin/atomic-editor/atomic-editor.js")
+        self.assertContains(page, static("admin/atomic-editor/atomic-editor.js"))
         self.assertContains(page, reverse("admin_post_inline_image"))
         self.assertContains(page, f'name="atomic-post-id" content="{post.pk}"')
 

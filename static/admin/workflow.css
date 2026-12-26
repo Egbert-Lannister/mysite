@@ -666,6 +666,40 @@ select.admin-input optgroup {
   overflow-wrap: anywhere;
 }
 
+/* Give long-form editors the full row instead of reserving Unfold's label column. */
+:is(#post_form, #project_form) .field-line:is(
+  .field-content, .field-project_method, .field-project_experiments, .field-project_conclusion
+) {
+  flex-direction: column;
+  align-items: stretch;
+  row-gap: 0.5rem;
+}
+
+:is(#post_form, #project_form) .field-line:is(
+  .field-content, .field-project_method, .field-project_experiments, .field-project_conclusion
+) > div:first-child {
+  width: auto;
+  min-width: 0;
+  height: auto;
+  line-height: normal;
+}
+
+/* The enhanced editor already has a title. Keep the original label for
+   assistive technology and as the visible fallback without JavaScript. */
+:is(#post_form, #project_form) .field-content:has(.post-md-workspace) > div:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.field-content:has(label.required) .post-md-preview-toolbar strong::after {
+  content: "*";
+  color: var(--admin-danger, #dc2626);
+  margin-left: 0.15rem;
+}
+
 /* Workspace toolbar actions and segmented mode control */
 .workflow-panel-actions {
   display: inline-flex;
@@ -842,7 +876,7 @@ html.has-tab-fullscreen #submit-row {
   grid-template-rows: minmax(0, 1fr) !important;
 }
 
-[data-tab-fullscreen-scope].is-tab-fullscreen:not([data-fs-layout="editor"]):not([data-fs-layout="preview"]) .workflow-editor-grid.has-split-resizer {
+[data-tab-fullscreen-scope].is-tab-fullscreen:not([data-fs-layout="editor"]):not([data-fs-layout="preview"]) .workflow-editor-grid:where(.has-split-resizer) {
   grid-template-columns: minmax(0, var(--fs-left-fr, 1fr)) 10px minmax(0, var(--fs-right-fr, 1fr)) !important;
   grid-template-rows: minmax(0, 1fr) !important;
 }
@@ -971,6 +1005,7 @@ html.has-tab-fullscreen #submit-row {
 }
 
 @media (max-width: 480px) {
+  :is(#post_form, #project_form) .post-md-workspace.is-tab-fullscreen[data-fs-layout="split"] .post-md-preview-wrap,
   [data-tab-fullscreen-scope].is-tab-fullscreen:not([data-fs-layout="editor"]):not([data-fs-layout="preview"]) .workflow-editor-grid {
     grid-template-columns: minmax(0, 1fr) !important;
     grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) !important;

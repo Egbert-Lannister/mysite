@@ -164,6 +164,9 @@ UPLOAD_STAGING_TTL_HOURS = 72  # Used by cleanup_upload_staging / draft touch lo
 UPLOAD_ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 UPLOAD_ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'webm'}
 MARKDOWN_PREVIEW_MAX_CHARS = 100_000
+# Reuse slots in the existing local cache. This is a per-worker payload cap,
+# not a separate cache allocation. Set to 0 to disable fragment reuse.
+PROJECT_HTML_CACHE_BYTES = int(os.environ.get("PROJECT_HTML_CACHE_BYTES", 1024 * 1024))
 # HTML project bodies may be up to UPLOAD_MAX_FILE_SIZE; admin saves/previews POST
 # that content as a form field, so the default 2.5MB request cap is too small.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 32 * 1024 * 1024
@@ -203,9 +206,9 @@ UNFOLD = {
     "SITE_SYMBOL": "article",
     "STYLES": [
         # Refresh the local icon subset even when Unfold's default URL is cached.
-        lambda request: static("unfold/fonts/material-symbols/styles.css") + "?v=20261222-icons3",
+        lambda request: static("unfold/fonts/material-symbols/styles.css") + "?v=20261226-icons4",
         lambda request: static("css/chinese-font.css"),
-        lambda request: static("admin/theme.css") + "?v=20261222-linear4",
+        lambda request: static("admin/theme.css") + "?v=20261226-hints",
     ],
     "DASHBOARD_CALLBACK": "mysite.admin_config.dashboard_callback",
     "BORDER_RADIUS": "8px",

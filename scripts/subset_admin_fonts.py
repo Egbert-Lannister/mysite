@@ -10,6 +10,7 @@ from the installed ``unfold`` package.
 Re-run this after adding icons to ``UNFOLD`` or upgrading django-unfold:
 
     python scripts/subset_admin_fonts.py
+    python -m unittest scripts.tests.test_admin_fonts
 """
 
 from __future__ import annotations
@@ -36,11 +37,17 @@ except ImportError:  # pragma: no cover
 UNFOLD_FONTS = UNFOLD_DIR / "static" / "unfold" / "fonts"
 
 # Places that can reference an icon name.
-SCAN_ROOTS = [UNFOLD_DIR, BASE_DIR / "templates", BASE_DIR / "mysite", BASE_DIR / "posts"]
-SCAN_SUFFIXES = {".html", ".py", ".js"}
+SCAN_ROOTS = [
+    UNFOLD_DIR, BASE_DIR / "templates", BASE_DIR / "mysite", BASE_DIR / "posts",
+    BASE_DIR / "static" / "admin",
+]
+SCAN_SUFFIXES = {".html", ".py", ".js", ".css"}
 
 ICON_SPAN_RE = re.compile(r"material-symbols-outlined[^>]*>(.*?)</(?:span|div)>", re.S)
-ICON_CONFIG_RE = re.compile(r'(?:"icon"|"site_symbol"|"SITE_SYMBOL"|icon)\s*[:=]\s*"([a-z0-9_]+)"')
+ICON_CONFIG_RE = re.compile(r"""(?:["'](?:icon|site_symbol|SITE_SYMBOL)["']|\bicon)\s*[:=]\s*["']([a-z0-9_]+)["']""")
+# Unfold sets pseudo-element icons through CSS content, --tw-content and
+# Tailwind content-['...'] utilities in stylesheets and widget classes.
+ICON_CONTENT_RE = re.compile(r"""\bcontent(?:\s*:\s*|-\[)["']([a-z0-9_]+)["']""")
 WORD_RE = re.compile(r"[a-z0-9_]+")
 
 # Icons that templates may pick at runtime, plus room to add sidebar entries
@@ -124,15 +131,18 @@ def used_icons(known: set[str]) -> set[str]:
             if path.suffix not in SCAN_SUFFIXES or not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
+            found.update(ICON_CONTENT_RE.findall(text.replace(r"\_", "_")))
+            if path.suffix == ".css":
+                continue
             for body in ICON_SPAN_RE.findall(text):
-                found |= {word for word in WORD_RE.findall(body) if word in known}
-            found |= {name for name in ICON_CONFIG_RE.findall(text) if name in known}
-    return found
+                found.update(WORD_RE.findall(body))
+            found.update(ICON_CONFIG_RE.findall(text))
+    return found & known
 
 
 def subset_material_symbols() -> None:
     source = UNFOLD_FONTS / "material-symbols" / "Material-Symbols-Outlined.woff2"
-    font = TTFont(source)
+    font = TTFont(source, recalcTimestamp=False)
     available = icon_map(font)
 
     icons = used_icons(set(available)) | (EXTRA_ICONS & set(available))

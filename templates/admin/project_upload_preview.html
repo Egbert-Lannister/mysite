@@ -4,25 +4,26 @@
 {% block content_title %}{% endblock %}
 {% block extrahead %}{{ block.super }}
 <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}"><link rel="stylesheet" href="{% static 'vendor/flatpickr/flatpickr.min.css' %}"><link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2"><link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic9">
-<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>
-<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic9"></script>
+<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script><script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script><script defer src="{% static 'vendor/flatpickr/flatpickr.min.js' %}"></script><script defer src="{% static 'admin/workflow.js' %}?v=20261226-drafts2"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261226-atomic11"></script>
 {{ atomic_editor_config|json_script:"atomic-editor-config" }}
 {% endblock %}
 {% block content %}
 <div class="workflow-shell">
-	<header class="workflow-header"><div><p class="page-eyebrow">Structured project editor</p><h1 class="workflow-title">{% if is_blank_mode %}新建项目{% else %}项目预览与编辑{% endif %}</h1><p class="workflow-subtitle">先讲清问题与方法，再安排实验和结论。保存失败时保留当前填写内容与暂存素材。</p></div><a href="{% url 'admin_project_upload' %}" class="workflow-button">返回创建方式</a></header>
+	<header class="workflow-header"><div><h1 class="workflow-title">{% if is_blank_mode %}新建项目{% else %}项目预览与编辑{% endif %}</h1><p class="workflow-subtitle">保存失败时保留当前填写内容与暂存素材。</p></div><a href="{% url 'admin_project_upload' %}" class="workflow-button">返回创建方式</a></header>
 	{% include "admin/_includes/steps.html" with current_step=2 %}
 	{% for warning in data.warnings %}<div class="workflow-warning">{{ warning }}</div>{% endfor %}
-	<form method="post" enctype="multipart/form-data" data-workflow-form data-autosave-url="{% url 'admin_project_upload_autosave' %}" data-atomic-editor-form data-atomic-upload-url="{% url 'admin_project_upload_inline_image' %}">
+	<form method="post" enctype="multipart/form-data" data-workflow-form {% if not data.date %}data-empty-draft-date="1" {% endif %}data-autosave-revision="{{ request.autosave_revision }}" data-autosave-url="{% url 'admin_project_upload_autosave' %}" data-atomic-editor-form data-atomic-upload-url="{% url 'admin_project_upload_inline_image' %}">
 		{% csrf_token %}
 		<input type="hidden" name="editor_token" value="{{ data.editor_token }}">
+		<input type="hidden" name="_draft_revision" value="{{ request.autosave_revision }}">
 		<input type="hidden" name="project_featured_present" value="1">
 		{# First submit button in DOM order: Enter implicitly activates this draft-save button. #}
 		<input type="hidden" name="action" value="draft" data-action-value="true">
 		<button type="submit" name="action" value="draft" tabindex="-1" aria-hidden="true" data-action="draft" data-pending-label="保存中…" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;">保存草稿</button>
 		{% if form.non_field_errors %}<div class="workflow-alert" role="alert">{% for error in form.non_field_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
 		<div class="grid xl:grid-cols-2 gap-4 items-start">
-			<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">01 · 基本信息</h2><p class="workflow-panel-description">标题、摘要与状态构成项目卡片和 Overview 的入口。</p></header><div class="workflow-panel-body">
+			<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">01 · 基本信息</h2></header><div class="workflow-panel-body">
 				{% include "admin/_includes/field.html" with field=form.title %}{% include "admin/_includes/field.html" with field=form.slug %}{% include "admin/_includes/field.html" with field=form.description %}
 				<div class="workflow-ai-actions"><button id="generate-summary" type="button" class="workflow-button">由 Overview 生成摘要</button><span id="summary-status" class="workflow-help" aria-live="polite">需先填写 06 · Overview</span></div>
 				<div class="grid sm:grid-cols-2 gap-3">{% include "admin/_includes/field.html" with field=form.project_status %}{% include "admin/_includes/field.html" with field=form.date %}</div>
@@ -64,12 +65,12 @@
 			<div class="mt-5 pt-4 border-t border-base-200 dark:border-base-700"><h3 class="workflow-panel-title mb-3">添加新素材</h3><div class="grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] gap-3 items-start">{% include "admin/_includes/field.html" with field=form.new_media_files %}{% include "admin/_includes/field.html" with field=form.new_media_section %}{% include "admin/_includes/field.html" with field=form.new_media_group %}</div><button type="submit" name="action" value="add_media" data-action="add_media" formnovalidate class="workflow-button" data-pending-label="上传中…">上传并加入暂存列表</button><p class="workflow-help inline ml-2">此操作不会发布项目。</p></div>
 		</div></section>
 
-		{% include "admin/_includes/research_field.html" with field=form.content preview_html=preview_html preview_field="content" section_number="06" section_title="Overview" section_description="回答研究或工程问题是什么、为什么重要、范围在哪里。LLM 摘要与标签只读取这一节。" %}
-		{% include "admin/_includes/research_field.html" with field=form.project_method preview_html=method_preview_html preview_field="project_method" section_number="07" section_title="Method" section_description="说明方法、模型和实现路径。05 中的方法图与框架图会紧邻这一节。" %}
-		{% include "admin/_includes/research_field.html" with field=form.project_experiments preview_html=experiments_preview_html preview_field="project_experiments" section_number="08" section_title="Experiments" section_description="说明实验设计与评估方式；下面的媒体按实验组紧随其后，不再混成统一画廊。" %}
-		{% include "admin/_includes/research_field.html" with field=form.project_conclusion preview_html=conclusion_preview_html preview_field="project_conclusion" section_number="08" section_title="Conclusion" section_description="总结结论、局限和后续工作；不要从图片或文件名推断未经验证的指标。" %}
+		{% include "admin/_includes/research_field.html" with field=form.content preview_html=preview_html preview_field="content" %}
+		{% include "admin/_includes/research_field.html" with field=form.project_method preview_html=method_preview_html preview_field="project_method" %}
+		{% include "admin/_includes/research_field.html" with field=form.project_experiments preview_html=experiments_preview_html preview_field="project_experiments" %}
+		{% include "admin/_includes/research_field.html" with field=form.project_conclusion preview_html=conclusion_preview_html preview_field="project_conclusion" %}
 
-		<div class="workflow-actions"><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存项目草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布项目</button></div></div>
+		<div class="workflow-actions"><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button" data-continue-later>稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存项目草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布项目</button></div></div>
 	</form>
 </div>
 {% endblock %}

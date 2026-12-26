@@ -95,7 +95,6 @@ class ArticleEditorForm(BaseContentEditorForm):
     )
     series = forms.ModelChoiceField(
         label="所属系列", queryset=Series.objects.none(), required=False,
-        help_text="可选；不归属系列时留空。",
     )
     series_order = forms.IntegerField(
         label="系列内排序", min_value=1, required=False,
@@ -121,22 +120,22 @@ class ProjectEditorForm(BaseContentEditorForm):
     project_status = forms.ChoiceField(label="项目状态", choices=Post.PROJECT_STATUS_CHOICES)
     content = forms.CharField(
         label="06 · Overview", required=True,
-        help_text="说明问题、目标与项目范围；不要在这里堆叠全部实验素材。",
+        help_text="说明问题、目标和项目范围。摘要和标签建议只使用这一节的内容。",
         widget=forms.Textarea(attrs={"rows": 16}),
     )
     project_method = forms.CharField(
         label="07 · Method", required=False,
-        help_text="方法、模型或实现路径；支持 Markdown、代码与数学公式。",
+        help_text="支持 Markdown、代码与数学公式。第 05 节中的方法图和框架图会显示在这里。",
         widget=forms.Textarea(attrs={"rows": 16}),
     )
     project_experiments = forms.CharField(
         label="08 · Experiments", required=False,
-        help_text="实验设计、数据集和评估方式；具体素材在 05 中按实验组组织。",
+        help_text="说明实验设计、数据集和评估方式。第 05 节的实验素材会按组显示在本节下方。",
         widget=forms.Textarea(attrs={"rows": 12}),
     )
     project_conclusion = forms.CharField(
-        label="Conclusion", required=False,
-        help_text="结论、局限和后续工作；不要从图片或文件名推断未经验证的数值。",
+        label="08 · Conclusion", required=False,
+        help_text="总结结论、局限和后续工作，只引用已验证的指标。",
         widget=forms.Textarea(attrs={"rows": 10}),
     )
     project_tech_stack = forms.CharField(

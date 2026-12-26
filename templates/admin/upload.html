@@ -7,7 +7,6 @@
 <div class="workflow-shell !max-w-3xl">
 	<header class="workflow-header"><div><h1 class="workflow-title">上传文章</h1><p class="workflow-subtitle">导入 Markdown / Notion ZIP，或从空白文章开始。项目请使用独立的项目流程。</p></div><a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">返回文章管理</a></header>
 	{% include "admin/_includes/steps.html" with current_step=1 %}
-	{% if has_draft %}<div class="workflow-warning">有一份尚未完成的文章预览。<a href="{% url 'admin_upload_preview' %}" class="font-medium underline">继续编辑</a>；成功导入新文件后才会替换它。</div>{% endif %}
 	{% if session_drafts %}
 	<section class="workflow-panel mt-4 p-4" aria-label="我的上传草稿">
 		<h2 class="workflow-panel-title mb-2">我的草稿（{{ session_drafts|length }}）</h2>

@@ -145,9 +145,12 @@ slug: custom-url-slug
 | `SECRET_KEY` | Django 密钥 | (开发密钥) |
 | `DEBUG` | 调试模式 | `False` |
 | `DATABASE_URL` | 数据库连接 URL | SQLite |
+| `PROJECT_HTML_CACHE_BYTES` | 每个工作进程可在现有本地缓存中保留的公开 HTML 净化结果字节数，设为 0 可关闭复用 | `1048576` |
 | `GISCUS_REPO` | GitHub 仓库（评论用） | - |
 | `GISCUS_REPO_ID` | Giscus 仓库 ID | - |
 | `GISCUS_CATEGORY_ID` | Giscus 分类 ID | - |
+
+每次访问 HTML 项目都先查库确认发布状态。本地缓存最多保留 4 份净化片段，每份上限为 256 KiB。预算按 UTF-8 正文字节计算，不含缓存元数据。修改 HTML 净化规则时需同步递增 `posts/html_import.py` 中的 `_HTML_POLICY_VERSION`。后台预览和导入始终执行净化。
 
 ## API 端点
 
@@ -192,6 +195,10 @@ python manage.py loadmd content --namespace personal-archive
 后台上传分为文章 Markdown/ZIP、项目 HTML ZIP、项目 Markdown/ZIP 三种模式，均先进入预览/编辑，再保存草稿或发布。HTML 项目 ZIP 只保留白名单内容；其 `data-title`、`data-description`、`data-group`、`data-section` 仅作为后台 `ProjectMedia` 元数据，公开页保持内联 HTML/figcaption 展示。Markdown/JPG/PNG 等上传会对图片做格式与内容校验，坏 ZIP 或非法 YAML 会返回可读错误而不会 500。
 
 尚未正式保存的上传草稿会自动持久化到数据库（`UploadDraft`），按当前登录账号隔离：上传 ZIP、打开空白编辑器或调整媒体/封面后会立即写入，编辑页中的字段修改约 1.6 秒防抖自动保存。退出登录、换浏览器或下次重新登录后，用同一账号进入“上传文章”/“上传项目”页，仍可在“我的草稿”列表中找回、继续编辑或删除。每个账号、每种类型最多保留 8 份草稿（`UPLOAD_MAX_SESSION_DRAFTS`）；超过时自动淘汰最久未更新的草稿并清理其暂存素材。
+
+自动保存只提交自上次确认后更改的字段。多个标签页编辑不同字段时可以合并。同一字段出现冲突时，先复制本页更改，再重新打开草稿核对。点击“稍后继续”会等到保存成功后再跳转。直接关闭标签页时，浏览器只能尽力发送最后一次更改。
+
+仅打开草稿不会改变版本或更新时间。保存草稿、发布和调整媒体会核对整个表单的版本。如果另一页已经保存了更新，服务器会拒绝过期提交，并显示本次提交的文字供复制。部署后，已打开的旧版编辑页缺少版本号，请先保留未保存的文字，再重新打开草稿。
 
 上传中的图片、视频等素材仍暂存在系统临时目录的 `upload_*` / `project_*` 目录中（自动保存记录的是草稿内容、元数据、媒体清单与暂存路径）。成功保存/发布、显式删除草稿或超限淘汰会立即清理对应暂存目录。`cleanup_upload_staging` 保留为可选的手动运维命令，用于按 TTL（默认 72 小时）清理历史遗留或失控的临时目录；不会由 cron 或任何调度器自动执行，建议先 dry-run 确认：
 

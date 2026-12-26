@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -19,6 +21,7 @@ from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 
+from . import admin_uploads
 from .admin_uploads import ARTICLE_SESSION_KEY, PROJECT_SESSION_KEY, cleanup_upload_staging
 from .models import Post, UploadDraft
 
@@ -679,6 +682,169 @@ class CrossSessionPersistenceTests(UploadDraftPersistenceBase):
 
 
 class AutosaveEndpointTests(UploadDraftPersistenceBase):
+    def test_inline_image_racing_an_autosave_preserves_both_changes(self):
+        self.upload_article_zip("---\ntitle: Initial\n---\n# Article")
+        row = UploadDraft.objects.get(owner=self.user)
+        write_upload = admin_uploads._write_upload
+        other = Client()
+        other.force_login(self.user)
+
+        def autosave_during_upload(*args, **kwargs):
+            result = write_upload(*args, **kwargs)
+            saved = other.post(reverse("admin_upload_autosave"), {
+                "editor_token": row.token, "_autosave_revision": row.updated_at.isoformat(),
+                "title": "Concurrent title",
+            })
+            self.assertEqual(saved.status_code, 200)
+            row.refresh_from_db()
+            return result
+
+        # Both writers see the same wall-clock tick, including the original creation.
+        with (
+            patch.object(admin_uploads, "_write_upload", side_effect=autosave_during_upload),
+            patch.object(timezone, "now", return_value=row.updated_at),
+        ):
+            response = self.client.post(reverse("admin_upload_inline_image"), {
+                "editor_token": row.token,
+                "image": SimpleUploadedFile("photo.png", png_bytes(), content_type="image/png"),
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["previous_revision"], row.updated_at.isoformat())
+        row.refresh_from_db()
+        self.assertEqual(response.json()["updated_at"], row.updated_at.isoformat())
+        self.assertEqual(row.title, "Concurrent title")
+        self.assertEqual(row.data["image_count"], 1)
+        self.assertEqual(row.data["assets"][0]["path"], response.json()["path"])
+
+    def test_live_preview_keeps_staging_active_and_renews_session_periodically(self):
+        self.upload_article_zip("---\ntitle: Preview\n---\n# Draft")
+        data = self.client.session[ARTICLE_SESSION_KEY]
+        staging = Path(data["staging_dir"])
+        os.utime(staging, (1_000_000, 1_000_000))
+        url = reverse("admin_post_preview_markdown")
+        fields = {"editor_token": data["editor_token"], "content": "Edit"}
+        preview = self.client.post(url, fields)
+        self.assertEqual(preview.status_code, 200)
+        self.assertFalse(preview.wsgi_request.session.modified)
+        self.assertGreater(staging.stat().st_mtime, 1_000_000)
+        session = self.client.session
+        session["_draft_activity"] = 0
+        session.save()
+        self.assertTrue(self.client.post(url, fields).wsgi_request.session.modified)
+
+    def test_versioned_edit_uses_database_state_and_reports_only_conflicting_fields(self):
+        self.upload_article_zip("---\ntitle: Original\n---\n# Body\n\nKeep this text")
+        token = self.client.session[ARTICLE_SESSION_KEY]["editor_token"]
+        page = self.client.get(reverse("admin_upload_preview"), {"draft": token})
+        row = UploadDraft.objects.get(token=token)
+        original = row.updated_at.isoformat()
+        self.assertContains(page, f'data-autosave-revision="{original}"')
+        url = reverse("admin_upload_autosave")
+        other = Client()
+        other.force_login(self.user)
+        saved = other.post(url, {
+            "editor_token": token, "_autosave_revision": original, "content": "Other tab",
+        }).json()
+        stale = self.client.post(url, {
+            "editor_token": token, "_autosave_revision": original, "title": "New title",
+        })
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["values"], {"title": "Original"})
+        self.assertEqual(stale.json()["updated_at"], saved["updated_at"])
+        with patch("posts.admin_uploads._normalize_draft_asset_urls") as normalize:
+            result = self.client.post(url, {
+                "editor_token": token, "_autosave_revision": saved["updated_at"], "title": "New title",
+            })
+            normalize.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual(result.json()["updated_at"], row.updated_at.isoformat())
+        self.assertEqual(row.data["content"], "Other tab")
+        self.assertEqual(row.title, "New title")
+        self.assertEqual(self.client.session[ARTICLE_SESSION_KEY]["content"], "Other tab")
+        # A stale session cannot overwrite the new title just by opening the editor.
+        self.assertContains(other.get(reverse("admin_upload_preview")), "New title")
+        row.refresh_from_db()
+        self.assertEqual(row.title, "New title")
+        row.delete()
+        self.assertEqual(self.client.post(url, {
+            "editor_token": token, "_autosave_revision": original, "title": "Deleted",
+        }).status_code, 404)
+        self.assertFalse(UploadDraft.objects.filter(token=token).exists())
+
+    def test_reverting_an_unacknowledged_save_handles_either_arrival_order(self):
+        self.client.get(reverse("admin_upload_blank"))
+        row = UploadDraft.objects.get(owner=self.user)
+        url = reverse("admin_upload_autosave")
+        for earlier_arrives_first in (False, True):
+            with (
+                self.subTest(earlier_arrives_first=earlier_arrives_first),
+                patch.object(timezone, "now", return_value=row.updated_at),
+            ):
+                params = {"editor_token": row.token, "_autosave_revision": row.updated_at.isoformat()}
+                earlier = {**params, "title": "Pending"}
+                if earlier_arrives_first:
+                    self.assertEqual(self.client.post(url, earlier).status_code, 200)
+                undo = self.client.post(url, {
+                    **params, "title": "", "_autosave_previous": json.dumps({"title": "Pending"}),
+                })
+                self.assertEqual(undo.status_code, 200)
+                self.assertEqual(undo.json()["rebased"], earlier_arrives_first)
+                self.assertEqual(self.client.post(url, earlier).status_code, 409)
+                row.refresh_from_db()
+                self.assertEqual(row.data["title"], "")
+
+    def test_versioned_project_unchecks_media_and_preserves_omitted_fields(self):
+        self.upload_project_zip(
+            "---\ntitle: Study\ncategory: projects\n---\n# Study\n\nOverview",
+            [("first.png", png_bytes()), ("second.png", png_bytes("red"))],
+        )
+        row = UploadDraft.objects.get(owner=self.user)
+        row.data.update(project_featured=True, meta_series="Series", project_method="Details")
+        row.save()
+        first, second = row.data["project_media"]
+        url = reverse("admin_project_upload_autosave")
+        response = self.client.post(url, {
+            "editor_token": row.token, "_autosave_revision": row.updated_at.isoformat(),
+            "project_featured": "0", f"media_{first['id']}_include": "0",
+            "project_method": "", "meta_series_order": "3",
+        })
+        self.assertEqual(response.status_code, 200)
+        row.refresh_from_db()
+        self.assertFalse(row.data["project_featured"])
+        self.assertFalse(row.data["project_media"][0]["include"])
+        self.assertEqual(row.data["project_media"][1], second)
+        self.assertEqual(row.data["project_method"], "")
+        self.assertEqual(row.data["meta_series"], "Series")
+        self.assertEqual(row.data["meta_series_order"], "3")
+        removed = self.client.post(url, {
+            "editor_token": row.token, "_autosave_revision": row.updated_at.isoformat(),
+            "media_missing_include": "1", "title": "Do not save",
+        })
+        self.assertEqual(removed.status_code, 409)
+        row.refresh_from_db()
+        self.assertEqual(row.title, "Study")
+
+    def test_versioned_html_only_accepts_metadata_and_no_op_does_not_rewrite(self):
+        self.upload_html_zip("<html><head><title>HTML</title></head><body>Keep this</body></html>")
+        row = UploadDraft.objects.get(owner=self.user)
+        content = row.data["content"]
+        url = reverse("admin_project_upload_autosave")
+        response = self.client.post(url, {
+            "editor_token": row.token, "_autosave_revision": row.updated_at.isoformat(),
+            "title": "Renamed", "content": "Not editable", "staging_dir": "Not editable",
+        })
+        self.assertEqual(response.status_code, 200)
+        row.refresh_from_db()
+        self.assertEqual(row.title, "Renamed")
+        self.assertEqual(row.data["content"], content)
+        self.assertNotEqual(row.data["staging_dir"], "Not editable")
+        repeated = self.client.post(url, {
+            "editor_token": row.token, "_autosave_revision": row.updated_at.isoformat(),
+            "title": "Renamed",
+        })
+        self.assertEqual(repeated.json()["updated_at"], row.updated_at.isoformat())
+        self.assertFalse(repeated.wsgi_request.session.modified)
+
     def test_article_autosave_updates_fields_partial_and_full_without_publishing(self):
         md = "---\ntitle: Autosave Article\ncategory: notes\n---\n# Body\n\nBody"
         self.upload_article_zip(md)

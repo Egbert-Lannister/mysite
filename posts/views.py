@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
 from django.conf import settings
@@ -12,18 +13,20 @@ from django.http import FileResponse, Http404, HttpResponse, HttpResponseNotAllo
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.translation import gettext
 from django.views.decorators.http import require_POST
+from taggit.models import TaggedItem
 
 from .admin_uploads import draft_for_preview_token, rewrite_preview_markdown
-from .html_import import sanitize_project_html
+from .html_import import render_public_project_html, sanitize_project_html
 from .models import Post, ProjectMedia, Series
 from .project_layout import build_media_sections, layout_media_group
+from .public_queries import PROJECT_ORDER, latest_published, published_page, selected_projects
 from .services import (
     generate_summary,
     generate_tags,
     validate_uploaded_image,
 )
 from .storage import get_private_media_root
-from .utils import render_markdown_with_toc
+from .utils import needs_katex, render_markdown_with_toc
 
 
 # ---------------------------------------------------------------------------
@@ -87,20 +90,40 @@ def draft_media(request, media_path):
 
 
 PROJECT_CARD_MEDIA_PRIORITY = {"framework": 0, "method": 1, "results": 2, "comparison": 3, "gallery": 4}
+_CARD_FIELDS = ("title", "slug", "category", "description", "date")
+_PROJECT_CARD_FIELDS = ("project_status", "project_featured", "project_tech_stack", "project_cover")
+
+
+def _cards(posts, *, articles_only=False, projects_only=False):
+    fields = _CARD_FIELDS
+    if not articles_only:
+        fields += _PROJECT_CARD_FIELDS
+    if not projects_only:
+        fields += ("series_id", "series__title", "series__slug")
+        posts = posts.select_related("series")
+    return posts.only(*fields).prefetch_related(Prefetch("tags", to_attr="card_tags"))
 
 
 def _project_card_prefetch():
+    # The card picker applies the complete priority and tie-break order.
     return Prefetch(
         "project_media",
-        queryset=ProjectMedia.objects.filter(kind="image").order_by("order", "id"),
+        queryset=(
+            ProjectMedia.objects.filter(kind="image")
+            .only("project_id", "file", "section", "order")
+            .order_by()
+        ),
         to_attr="card_images",
     )
 
 
 def _assign_project_card_images(projects):
     for project in projects:
-        images = sorted(project.card_images, key=lambda item: (PROJECT_CARD_MEDIA_PRIORITY.get(item.section, 5), item.order, item.pk))
-        project.card_image = images[0] if images else None
+        project.card_image = min(
+            project.card_images,
+            key=lambda item: (PROJECT_CARD_MEDIA_PRIORITY.get(item.section, 5), item.order, item.pk),
+            default=None,
+        )
 
 
 def _annotated_series_queryset():
@@ -112,12 +135,12 @@ def _annotated_series_queryset():
 
 
 def index(request):
-    published = Post.objects.filter(published=True).select_related("series").prefetch_related("tags")
-    post_list = list(published.exclude(category="projects").order_by("-date")[:7])
+    articles = latest_published(Post.objects.exclude(category="projects"), 7)
+    post_list = list(_cards(articles, articles_only=True))
     projects = list(
-        published.filter(category="projects")
+        selected_projects(3)
+        .only(*_CARD_FIELDS, *_PROJECT_CARD_FIELDS)
         .prefetch_related(_project_card_prefetch())
-        .order_by("-project_featured", "-date")[:3]
     )
     _assign_project_card_images(projects)
     featured_series = _annotated_series_queryset().filter(is_featured=True).order_by("order")[:3]
@@ -139,15 +162,16 @@ CATEGORY_META = {
 
 
 def category_list(request, category: str):
-    qs = Post.objects.filter(published=True, category=category).select_related("series").prefetch_related("tags")
+    scope = Post.objects.filter(category=category)
+    number = request.GET.get("page")
     if category == "projects":
-        qs = qs.prefetch_related(_project_card_prefetch())
-    ordering = ("-project_featured", "-date") if category == "projects" else ("-date",)
-    qs = qs.order_by(*ordering)
-    paginator = Paginator(qs, 10)
-    posts = paginator.get_page(request.GET.get("page"))
-    if category == "projects":
+        posts = published_page(scope, number, ordering=PROJECT_ORDER)
+        cards = _cards(posts.object_list, projects_only=True)
+        posts.object_list = cards.prefetch_related(_project_card_prefetch())
         _assign_project_card_images(posts.object_list)
+    else:
+        posts = published_page(scope, number, indexed_category=True)
+        posts.object_list = _cards(posts.object_list, articles_only=True)
     meta = CATEGORY_META.get(category, {"label": category.title(), "desc": ""})
     return render(request, "category.html", {
         "posts": posts,
@@ -158,7 +182,7 @@ def category_list(request, category: str):
 
 
 def tag_list(request, tag: str):
-    qs = Post.objects.filter(published=True, tags__name__in=[tag]).select_related("series").prefetch_related("tags").order_by("-date").distinct()
+    qs = _cards(Post.objects.filter(published=True, tags__name__in=[tag])).order_by("-date").distinct()
     paginator = Paginator(qs, 10)
     posts = paginator.get_page(request.GET.get("page"))
     return render(request, "tag.html", {"posts": posts, "tag": tag})
@@ -168,7 +192,8 @@ def search(request):
     from django.db import connection
 
     query = request.GET.get("q", "").strip()
-    posts = Post.objects.none()
+    matches = Post.objects.none()
+    ordering = ("-date",)
     if query:
         if connection.vendor == "postgresql":
             from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
@@ -184,14 +209,10 @@ def search(request):
                 )
             )
             sq = SearchQuery(query)
-            posts = (
-                Post.objects.filter(published=True)
-                .annotate(rank=SearchRank(vector, sq))
-                .filter(rank__gte=0.05)
-                .order_by("-rank", "-date")
-            )
+            matches = Post.objects.annotate(rank=SearchRank(vector, sq)).filter(rank__gte=0.05)
+            ordering = ("-rank", "-date")
         else:
-            posts = Post.objects.filter(
+            matches = Post.objects.filter(
                 Q(title__icontains=query)
                 | Q(description__icontains=query)
                 | Q(content__icontains=query)
@@ -199,11 +220,9 @@ def search(request):
                 | Q(project_method__icontains=query)
                 | Q(project_experiments__icontains=query)
                 | Q(project_conclusion__icontains=query),
-                published=True,
-            ).order_by("-date")
-    if query:
-        posts = posts.select_related("series").prefetch_related("tags")
-    posts = Paginator(posts, 10).get_page(request.GET.get("page"))
+            )
+    posts = published_page(matches, request.GET.get("page"), ordering=ordering)
+    posts.object_list = _cards(posts.object_list)
     return render(request, "search.html", {"posts": posts, "query": query})
 
 
@@ -224,18 +243,43 @@ def robots_txt(request):
     return HttpResponse("\n".join(lines) + "\n", content_type="text/plain; charset=utf-8")
 
 
+def _series_cards(series):
+    articles = series.get_posts()
+    posts = list(articles.only("series_id", "category", "slug", "title", "date", "description"))
+    if not posts:
+        return posts
+
+    # Match instance.tags.all() insertion order. Taggit's normal bulk prefetch
+    # omits this ordering. A subquery also avoids one SQL parameter per article.
+    links = (
+        TaggedItem.objects.filter(
+            content_type__app_label=Post._meta.app_label,
+            content_type__model=Post._meta.model_name,
+            object_id__in=articles.values("pk"),
+        )
+        .select_related("tag")
+        .order_by("pk")
+    )
+    tags_by_post = defaultdict(list)
+    for link in links.iterator():
+        tags_by_post[link.object_id].append(link.tag)
+    for post in posts:
+        post.card_tags = tags_by_post[post.pk]
+    return posts
+
+
 def series_detail(request, slug: str):
     series = get_object_or_404(Series, slug=slug)
-    posts = series.get_posts()
+    posts = _series_cards(series)
     return render(request, "series_detail.html", {
         "series": series,
         "posts": posts,
-        "post_count": posts.count(),
+        "post_count": len(posts),
     })
 
 
 def post_detail(request, slug: str):
-    post = get_object_or_404(Post, slug=slug, published=True)
+    post = get_object_or_404(Post.objects.select_related("series"), slug=slug, published=True)
     if post.category == "projects":
         return redirect("posts:project_detail", slug=post.slug)
     html, toc_items = render_markdown_with_toc(post.content)
@@ -255,7 +299,9 @@ def post_detail(request, slug: str):
 
     series_context = None
     if post.series:
-        series_posts = list(post.series.get_posts())
+        series_posts = list(
+            post.series.get_posts().only("series_id", "series_order", "category", "slug", "title")
+        )
         total_posts = len(series_posts)
         current_index = None
         for idx, p in enumerate(series_posts, 1):
@@ -276,6 +322,7 @@ def post_detail(request, slug: str):
         "post": post,
         "category_url_name": f"posts:{post.category}_list",
         "html": html,
+        "needs_katex": needs_katex(html),
         "toc_items": toc_items,
         "giscus": giscus_config,
         "giscus_enabled": giscus_enabled,
@@ -286,7 +333,6 @@ def post_detail(request, slug: str):
 def project_detail(request, slug: str):
     project = get_object_or_404(Post, slug=slug, category="projects", published=True)
     is_html_project = project.project_content_mode == "html"
-    media = list(project.project_media.all())
     method_media = []
     framework_media = []
     sections = []
@@ -294,12 +340,12 @@ def project_detail(request, slug: str):
     toc_items = []
 
     if is_html_project:
-        from .html_import import sanitize_project_html
-        html = sanitize_project_html(project.content)
+        html = render_public_project_html(project.content)
         hero_media = None
         if project.project_cover:
             hero_media = {"url": project.project_cover.url, "title": gettext("Cover: %(title)s") % {"title": project.title}, "description": project.description}
     else:
+        media = list(project.project_media.all())
         html, toc_items = render_markdown_with_toc(project.content)
         method_html = render_markdown_with_toc(project.project_method)[0] if project.project_method.strip() else ""
         experiments_html = render_markdown_with_toc(project.project_experiments)[0] if project.project_experiments.strip() else ""
@@ -324,6 +370,7 @@ def project_detail(request, slug: str):
     return render(request, "project_detail.html", {
         "project": project,
         "html": html,
+        "needs_katex": needs_katex(html, method_html, experiments_html, conclusion_html),
         "toc_items": toc_items,
         "is_html_project": is_html_project,
         "hero_media": hero_media,

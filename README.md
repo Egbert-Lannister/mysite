@@ -147,9 +147,12 @@ Your markdown content here...
 | `SECRET_KEY` | Django secret key | (dev key) |
 | `DEBUG` | Debug mode | `False` |
 | `DATABASE_URL` | Database connection URL | SQLite |
+| `PROJECT_HTML_CACHE_BYTES` | Per-worker cap for sanitized public HTML in the existing local cache. Set to 0 to disable reuse. | `1048576` |
 | `GISCUS_REPO` | GitHub repo for comments | - |
 | `GISCUS_REPO_ID` | Giscus repo ID | - |
 | `GISCUS_CATEGORY_ID` | Giscus category ID | - |
+
+Each HTML project request checks publication in the database. The local cache holds only sanitized fragments in four slots, up to 256 KiB each. The cap covers UTF-8 payloads and excludes cache metadata. Updates to the HTML sanitizer must bump `_HTML_POLICY_VERSION` in `posts/html_import.py`. Previews and imports always run the sanitizer.
 
 ## API Endpoints
 
@@ -169,6 +172,10 @@ Your markdown content here...
 Admin uploads support article Markdown/ZIP, project HTML ZIPs, and legacy project Markdown/ZIPs. Every mode enters a preview/editor before saving a draft or publishing. HTML imports keep only allow-listed markup; `data-title`, `data-description`, `data-group`, and `data-section` are stored as `ProjectMedia` metadata while the public page renders the sanitized inline HTML and `figcaption`.
 
 Draft uploads that have not been saved as a Post are persisted automatically in the database (`UploadDraft`), isolated by the logged-in account. Uploading a ZIP, opening a blank editor, or changing media/cover immediately writes the draft; field edits in the preview editor are debounced and autosaved after about 1.6 seconds. After logging out, switching browsers, or logging back in later, the same account can find the draft under “我的草稿” on the upload article/project pages, then continue editing or delete it. Each account keeps at most 8 drafts per type (`UPLOAD_MAX_SESSION_DRAFTS`); older drafts and their staging files are evicted automatically.
+
+Autosave sends fields changed since the last confirmed save. Edits to different fields can merge across tabs. If edits to the same field conflict, copy your changes before reopening the draft. “稍后继续” waits for confirmation. Closing the tab directly only allows a best-effort save.
+
+Opening a draft leaves its revision and update time unchanged. Saving a draft, publishing, and changing media check the full form's revision. If another tab has saved a newer revision, the server rejects the stale submission and displays the submitted text for recovery. Editors opened before this upgrade lack the revision field. Copy any unsaved text and reopen those drafts after deployment.
 
 Uploaded images/videos are still staged under the system temp directory (or `TMPDIR`/`TEMP`) as `upload_*` / `project_*` directories; the autosaved draft stores the content, metadata, asset list, and staging path. Successful save/publish, explicit deletion, or limit eviction removes the staging directory immediately. `cleanup_upload_staging` remains an optional manual command for old/orphaned temp directories (TTL default 72 hours); it is not scheduled by cron or any scheduler. Run a dry-run first:
 

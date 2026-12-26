@@ -37,6 +37,11 @@
 	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261222-linear3">
 	{{ public_js_labels|json_script:"public-ui-labels" }}
 	<script defer src="{% static 'js/site.js' %}?v=20261222-linear2"></script>
+	{% if needs_katex %}
+	<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
+	<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script>
+	<script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script>
+	{% endif %}
 	{% block extra_head %}{% endblock %}
 </head>
 <body class="text-ink-900 dark:text-ink-100 antialiased">

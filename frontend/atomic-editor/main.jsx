@@ -6,6 +6,7 @@ import { EditorView } from "@codemirror/view";
 import "@atomic-editor/editor/styles.css";
 import "./atomic-editor.css";
 import { atomicGallery, mergePayloadsWithStandaloneImage } from "./gallery-extension";
+import { createPreviewPaths } from "./preview-paths.mjs";
 
 const TARGET_NAMES = [
   "content",
@@ -17,8 +18,8 @@ const CODE_LANGUAGES = ATOMIC_CODE_LANGUAGES;
 const EDITOR_EXTENSIONS = [atomicGallery()];
 const IMAGE_EXTENSION_RE = /\.(gif|jpe?g|png|webp)$/i;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const DEFAULT_HINT_TEXT = "可拖入/粘贴图片；按住已上传图片拖到另一张左/右侧即可并排同一行";
-const sharedUrlToPath = new Map();
+const DEFAULT_HINT_TEXT = "将图片拖到另一张图片的左侧或右侧即可并排显示";
+const sharedUrlToPath = createPreviewPaths();
 
 function readEditorConfig() {
   const script = document.getElementById("atomic-editor-config");
@@ -112,18 +113,12 @@ function MountedAtomicEditor({
   editorToken,
   ariaLabel,
   initialMarkdown: initialDisplayMarkdown,
-  urlToPath,
 }) {
   const handleRef = useRef(null);
   const shellRef = useRef(null);
   const fileInputRef = useRef(null);
   const statusTimerRef = useRef(null);
   const draggingRef = useRef(false);
-  useMemo(() => {
-    for (const [url, path] of Object.entries(urlToPath || {})) {
-      if (url && path) sharedUrlToPath.set(url, path);
-    }
-  }, [urlToPath]);
   const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState({
     tone: "info",
@@ -198,13 +193,7 @@ function MountedAtomicEditor({
       if (!ta) return;
       // The editor displays protected preview URLs for draft assets, while
       // the form/autosave payload must keep raw staging-relative paths.
-      let raw = markdown;
-      const entries = Array.from(sharedUrlToPath.entries()).sort(
-        (a, b) => b[0].length - a[0].length,
-      );
-      for (const [url, path] of entries) {
-        if (url && raw.includes(url)) raw = raw.split(url).join(path);
-      }
+      const raw = sharedUrlToPath.restore(markdown);
       if (ta.value === raw) return;
       ta.value = raw;
       // Existing workflow.js listens to input for autosave and the server-side
@@ -228,7 +217,8 @@ function MountedAtomicEditor({
       const view = getView();
       if (!view) {
         if (ta) {
-          ta.value = `${ta.value}${ta.value && !ta.value.endsWith("\n") ? "\n\n" : ""}${markdown}\n`;
+          const raw = sharedUrlToPath.restore(markdown);
+          ta.value = `${ta.value}${ta.value && !ta.value.endsWith("\n") ? "\n\n" : ""}${raw}\n`;
           ta.dispatchEvent(new Event("input", { bubbles: true }));
         }
         return;
@@ -341,6 +331,11 @@ function MountedAtomicEditor({
           }
           if (payload.preview_url && payload.path) {
             sharedUrlToPath.set(payload.preview_url, payload.path);
+          }
+          if (payload.previous_revision && payload.updated_at) {
+            shellRef.current?.closest("form")?.dispatchEvent(
+              new CustomEvent("draft-asset-saved", { detail: payload }),
+            );
           }
           uploaded.push(payload);
         }
@@ -570,7 +565,6 @@ function mountTextarea(textarea, {
   postId = "",
   editorToken = "",
   initialMarkdown = null,
-  urlToPath = {},
 }) {
   if (!textarea || textarea.dataset.atomicMounted === "1") return;
   if (textarea.disabled || textarea.readOnly) return;
@@ -607,7 +601,6 @@ function mountTextarea(textarea, {
       editorToken={editorToken}
       ariaLabel={ariaLabel}
       initialMarkdown={initialMarkdown}
-      urlToPath={urlToPath}
     />,
   );
 }
@@ -615,7 +608,9 @@ function mountTextarea(textarea, {
 function initAtomicEditors() {
   const editorConfig = readEditorConfig();
   const displaySources = editorConfig.sources || {};
-  const urlToPath = editorConfig.urlToPath || {};
+  for (const [url, path] of Object.entries(editorConfig.urlToPath || {})) {
+    if (url && path) sharedUrlToPath.set(url, path);
+  }
   document.querySelectorAll("form[data-atomic-editor-form]").forEach((form) => {
     const uploadUrl = form.dataset.atomicUploadUrl || "";
     const editorToken = form.querySelector("input[name=editor_token]")?.value || "";
@@ -625,7 +620,6 @@ function initAtomicEditors() {
           uploadUrl,
           editorToken,
           initialMarkdown: displaySources[textarea.name] ?? null,
-          urlToPath,
         });
       }
     });

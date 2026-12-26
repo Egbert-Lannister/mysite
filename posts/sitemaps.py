@@ -29,7 +29,12 @@ class ArticleSitemap(Sitemap):
     priority = 0.9
 
     def items(self):
-        return Post.objects.filter(published=True).exclude(category="projects").order_by("-date")
+        return (
+            Post.objects.filter(published=True)
+            .exclude(category="projects")
+            .only("category", "slug", "updated_at")
+            .order_by("-date")
+        )
 
     def lastmod(self, obj: Post):
         return obj.updated_at
@@ -40,7 +45,11 @@ class ProjectSitemap(Sitemap):
     priority = 0.85
 
     def items(self):
-        return Post.objects.filter(published=True, category="projects").order_by("-date")
+        return (
+            Post.objects.filter(published=True, category="projects")
+            .only("category", "slug", "updated_at")
+            .order_by("-date")
+        )
 
     def lastmod(self, obj: Post):
         return obj.updated_at
@@ -51,7 +60,7 @@ class SeriesSitemap(Sitemap):
     priority = 0.75
 
     def items(self):
-        return Series.objects.all().order_by("order", "-created_at")
+        return Series.objects.only("slug", "updated_at").order_by("order", "-created_at")
 
     def lastmod(self, obj: Series):
         return obj.updated_at

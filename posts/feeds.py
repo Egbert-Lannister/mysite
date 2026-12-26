@@ -1,6 +1,7 @@
 from django.contrib.syndication.views import Feed
-from django.urls import reverse
+
 from .models import Post
+from .public_queries import latest_published
 
 
 class LatestPostsFeed(Feed):
@@ -9,7 +10,7 @@ class LatestPostsFeed(Feed):
     description = "A space for ideas, words, and wonder."
 
     def items(self):
-        return Post.objects.filter(published=True).order_by("-date")[:30]
+        return latest_published(Post.objects.all(), 30).only("title", "description", "category", "slug")
 
     def item_title(self, item: Post):
         return item.title

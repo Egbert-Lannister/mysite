@@ -1,6 +1,53 @@
-import re
 import hashlib
+import re
 from html import escape, unescape
+from html.parser import HTMLParser
+
+
+class _MathProbe(HTMLParser):
+    """Check ambiguous fragments without treating code samples as formulas."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.code_depth = 0
+        self.found = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("pre", "code"):
+            self.code_depth += 1
+        if attrs and "katex" in (dict(attrs).get("class") or ""):
+            self.found = True
+
+    def handle_endtag(self, tag):
+        if tag in ("pre", "code"):
+            self.code_depth -= 1
+
+    def handle_data(self, text):
+        if not self.code_depth and ("$" in text or r"\(" in text):
+            self.found = True
+
+
+def needs_katex(*fragments: str) -> bool:
+    """Inspect sanitized public HTML using the delimiters in js/article.js."""
+    for html in fragments:
+        if "$" in html or r"\(" in html:
+            if "<pre" not in html and "<code" not in html:
+                return True
+        elif not any(marker in html for marker in ("katex", "&#", "&dollar;", "&bsol;", "&lpar;")):
+            continue
+        # Bound the extra parsing work for ambiguous code, entities and
+        # pre-rendered KaTeX classes. Large fragments keep the original assets.
+        if len(html) > 100_000:
+            return True
+        probe = _MathProbe()
+        try:
+            probe.feed(html)
+            probe.close()
+        except (ValueError, AssertionError):
+            return True
+        if probe.found or probe.code_depth:
+            return True
+    return False
 
 
 def slugify_header(text: str, sep: str = '-') -> str:

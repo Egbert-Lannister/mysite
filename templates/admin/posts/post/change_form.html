@@ -3,13 +3,13 @@
 
 {% block extrahead %}{{ block.super }}
 <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
-<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2">
+<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261226-editor">
 <link rel="stylesheet" href="{% static 'admin/atomic-editor/atomic-editor.css' %}?v=20261222-atomic9">
-<script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>
+<script defer src="{% static 'admin/workflow.js' %}?v=20261226-drafts"></script>
 <meta name="atomic-upload-url" content="{% url 'admin_post_inline_image' %}">
 <meta name="atomic-post-id" content="{{ original.pk|default:'' }}">
 <meta name="atomic-content-mode" content="{% if original.project_content_mode == 'html' %}html{% else %}markdown{% endif %}">
-<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261222-atomic9"></script>
+<script type="module" src="{% static 'admin/atomic-editor/atomic-editor.js' %}?v=20261226-atomic11"></script>
 <style>
 /* 编辑页内容区加宽（Unfold 在 change_form 下往往仍用 container 限制宽度） */
 body.app-posts.model-post.change-form #content,
@@ -239,15 +239,6 @@ body.app-posts.model-project.change-form #content {
 }
 .post-md-workspace.is-tab-fullscreen:not([data-fs-layout="editor"]):not([data-fs-layout="preview"]) .post-md-preview-wrap.has-split-resizer > .tab-fs-resizer {
 	display: block;
-}
-@media (max-width: 480px) {
-	.post-md-workspace.is-tab-fullscreen:not([data-fs-layout="editor"]):not([data-fs-layout="preview"]) .post-md-preview-wrap {
-		grid-template-columns: minmax(0, 1fr) !important;
-		grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) !important;
-	}
-	.post-md-workspace.is-tab-fullscreen .tab-fs-resizer {
-		display: none !important;
-	}
 }
 .post-md-workspace.is-tab-fullscreen .post-md-editor-col,
 .post-md-workspace.is-tab-fullscreen .post-md-preview-pane {

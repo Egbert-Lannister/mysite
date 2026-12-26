@@ -7,7 +7,6 @@
 <div class="workflow-shell !max-w-5xl">
 	<header class="workflow-header"><div><p class="page-eyebrow">Project publishing</p><h1 class="workflow-title">创建项目</h1><p class="workflow-subtitle">选择安全 HTML ZIP，或使用结构化编辑器。两种方式都会先预览，再保存草稿或发布。</p></div><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">返回项目管理</a></header>
 	{% include "admin/_includes/steps.html" with current_step=1 %}
-	{% if has_draft %}<div class="workflow-warning">有一份尚未完成的项目预览。<a href="{% url 'admin_project_upload_preview' %}" class="font-medium underline">继续编辑</a>；成功导入新项目后才会替换它。</div>{% endif %}
 	{% if session_drafts %}
 	<section class="workflow-panel mt-4 p-4" aria-label="我的上传草稿">
 		<h2 class="workflow-panel-title mb-2">我的草稿（{{ session_drafts|length }}）</h2>

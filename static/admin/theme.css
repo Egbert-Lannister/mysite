@@ -1008,6 +1008,18 @@ body.change-form .grow.relative {
   max-width: 100%;
 }
 
+/* These field hints repeat the label or the section above. Unfold renders
+   validation errors separately. Keep media inlines and upload guidance intact. */
+:is(#post_form, #project_form, #series_form) .field-line:is(
+  .field-title, .field-slug, .field-description, .field-content,
+  .field-series, .field-project_status, .field-cover_image, .field-is_featured
+):not(.inline-group *) .leading-relaxed.mt-2.text-xs,
+#post_form fieldset:has(.field-tags) > .leading-relaxed.max-w-4xl,
+#post_form fieldset.collapse > details > .leading-relaxed.max-w-4xl,
+#series_form fieldset:has(.field-title, .cover-paste-zone) > .leading-relaxed.max-w-4xl {
+  display: none;
+}
+
 /* Primary & secondary buttons */
 body button.bg-primary-600,
 body a.bg-primary-600,

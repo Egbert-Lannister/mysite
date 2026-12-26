@@ -62,6 +62,7 @@
   const form = $("[data-workflow-form], #post_form, #project_form");
   if (form) {
     form.addEventListener("submit", (event) => {
+      if (event.defaultPrevented) return;
       if (form.dataset.submitting === "true") { event.preventDefault(); return; }
       form.dataset.submitting = "true";
       const submitter = event.submitter;
@@ -88,74 +89,125 @@
   const AUTOSAVE_DELAY = 1600;
   const AUTOSAVE_RETRY_DELAY = 5000;
   function collectAutosaveFields(autosaveForm) {
-    const params = new URLSearchParams();
+    const snapshot = new Map();
     for (const field of autosaveForm.elements) {
-      if (!field.name || field.disabled) continue;
-      const tag = (field.tagName || "").toLowerCase();
-      const type = (field.type || "").toLowerCase();
-      if (["file", "submit", "button", "reset", "image"].includes(type)) continue;
-      if (tag === "button") continue;
-      if (field.name === "action" || field.name === "csrfmiddlewaretoken") continue;
-      if (type === "checkbox" || type === "radio") {
-        if (field.checked) params.append(field.name, field.value || "on");
-        continue;
-      }
-      if (tag === "select") {
-        for (const option of field.options) {
-          if (option.selected) params.append(field.name, option.value);
-        }
-        continue;
-      }
-      params.append(field.name, field.value);
+      const name = field.name;
+      if (!name || field.disabled || field.tagName === "BUTTON") continue;
+      if (["file", "submit", "button", "reset", "image"].includes(field.type)) continue;
+      if (["action", "csrfmiddlewaretoken", "_draft_revision", "project_featured_present"].includes(name)) continue;
+      if (name.startsWith("new_media_")) continue; // Used only by the add-media action.
+      if (field.type === "radio" && !field.checked) continue;
+      snapshot.set(name, field.type === "checkbox" ? (field.checked ? "1" : "0") : field.value);
     }
-    return params;
+    return snapshot;
   }
 
   $$("form[data-autosave-url]").forEach((autosaveForm) => {
     const endpoint = autosaveForm.dataset.autosaveUrl;
     const statusEl = autosaveForm.querySelector("[data-autosave-status]") || $("[data-autosave-status]");
-    let timer = null;
-    let retryTimer = null;
-    let controller = null;
+    const confirmed = collectAutosaveFields(autosaveForm);
+    const token = confirmed.get("editor_token");
+    const revisionField = autosaveForm.querySelector("input[name='_draft_revision']");
+    let revision = autosaveForm.dataset.autosaveRevision;
+    if (autosaveForm.dataset.emptyDraftDate && confirmed.has("date")) confirmed.set("date", "");
+    let verified = null;
+    let uncertain = new Map();
+    let inFlight = null;
+    let pendingSubmit = null;
+    let timer;
     let version = 0;
-    let disabled = false;
+    let beaconVersion = -1;
     let dirty = false;
+    let disabled = false;
+    let manual = false;
+    let continueUrl = null;
+    let conflict = false;
+
+    function setRevision(next) {
+      revision = next;
+      if (revisionField) revisionField.value = next;
+    }
+
+    autosaveForm.addEventListener("draft-asset-saved", ({ detail }) => {
+      // Inline uploads change the row version but no editable fields.
+      if (revision === detail.previous_revision) setRevision(detail.updated_at);
+    });
 
     function scheduleAutosave(delay = AUTOSAVE_DELAY) {
       if (disabled || !endpoint) return;
-      version += 1;
       clearTimeout(timer);
-      clearTimeout(retryTimer);
-      // Do not keep showing an older "saved" timestamp while a newer edit is
-      // waiting for the debounce window; otherwise the UI looks saved before
-      // the upload/autosave request has actually completed.
       showStatus(statusEl, "有未保存更改…");
       timer = setTimeout(runAutosave, delay);
     }
 
-    function cancelAutosave() {
-      disabled = true;
-      version += 1;
-      clearTimeout(timer);
-      clearTimeout(retryTimer);
-      if (controller) controller.abort();
+    function changes() {
+      const fields = collectAutosaveFields(autosaveForm);
+      fields.delete("editor_token");
+      for (const [name, value] of fields) {
+        // A lost reply may have committed even if the user has since undone
+        // the edit. Reassert that field until a response confirms its value.
+        if (confirmed.get(name) === value && !uncertain.has(name) && !inFlight?.has(name)) {
+          fields.delete(name);
+        }
+      }
+      return fields;
     }
 
-    async function runAutosave(isManual = false) {
-      if (disabled || autosaveForm.dataset.submitting === "true" || !endpoint) return;
+    function requestBody(fields, pending, leaving = false) {
+      const body = new URLSearchParams(fields);
+      body.set("editor_token", token);
+      // After a conflict only the fields returned by the server were checked.
+      // Force a check before editing another field from the older snapshot.
+      const needsCheck = verified && [...fields.keys()].some(name => !verified.has(name));
+      body.set("_autosave_revision", needsCheck ? "check" : revision);
+      const supersedes = pending.size && [...fields].some(([name, value]) => pending.get(name) !== value);
+      if (supersedes || (leaving && needsCheck)) {
+        const previous = {};
+        for (const name of fields.keys()) {
+          previous[name] = (pending.get(name) ?? confirmed.get(name) ?? "").trim();
+        }
+        body.set("_autosave_previous", JSON.stringify(previous));
+      }
+      return body;
+    }
+
+    function canRetry(fields, values) {
+      if (!values) return false;
+      for (const [name, value] of fields) {
+        const remote = values[name];
+        if (remote === undefined || (remote !== confirmed.get(name)?.trim() &&
+            remote !== value.trim() && remote !== uncertain.get(name)?.trim())) return false;
+      }
+      return true;
+    }
+
+    function saved(message) {
+      dirty = false;
+      showStatus(statusEl, message);
+      if (continueUrl) window.location.assign(continueUrl);
+    }
+
+    async function runAutosave() {
+      if (disabled || inFlight || autosaveForm.dataset.submitting === "true" || !endpoint) return;
       clearTimeout(timer);
-      clearTimeout(retryTimer);
-      const requestVersion = version;
       const csrf = csrfToken(autosaveForm);
-      if (!csrf) {
-        showStatus(statusEl, "自动保存失败：缺少 CSRF", true);
+      if (!csrf || !token || !revision) {
+        showStatus(statusEl, "无法自动保存，请先复制更改并重新打开草稿", true);
         return;
       }
-      if (controller) controller.abort();
-      controller = new AbortController();
-      const body = collectAutosaveFields(autosaveForm);
-      body.set("_autosave_full", "1");
+      const fields = changes();
+      const isManual = manual;
+      manual = false;
+      if (!fields.size) {
+        saved("没有未保存更改");
+        return;
+      }
+      const sentVersion = version;
+      let acknowledged = false;
+      inFlight = fields;
       showStatus(statusEl, isManual ? "正在保存草稿…" : "正在自动保存…");
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
       try {
         const response = await fetch(endpoint, {
           method: "POST",
@@ -165,64 +217,149 @@
             "X-CSRFToken": csrf,
             "X-Requested-With": "XMLHttpRequest",
           },
-          body,
+          body: requestBody(fields, uncertain),
           signal: controller.signal,
         });
-        let payload = null;
-        try { payload = await response.json(); } catch (_) { payload = null; }
-        if (response.status === 404 || response.status === 409) {
-          showStatus(statusEl, "草稿已失效，请刷新页面后重试", true);
+        const payload = await response.json();
+        if (disabled) return;
+        if (response.status === 409 && payload.updated_at && canRetry(fields, payload.values)) {
+          if (revision !== payload.updated_at || !verified) verified = new Set();
+          setRevision(payload.updated_at);
+          for (const [name, value] of fields) {
+            verified.add(name);
+            const remote = payload.values[name];
+            if (remote === value.trim()) confirmed.set(name, value);
+            else if (remote === uncertain.get(name)?.trim()) confirmed.set(name, uncertain.get(name));
+          }
+          uncertain.clear();
+          manual ||= isManual;
+          scheduleAutosave(300);
           return;
         }
-        if (!response.ok || !payload || !payload.ok) {
-          throw new Error(payload?.error || `自动保存失败（HTTP ${response.status}）`);
+        if (response.status === 404 || response.status === 409) {
+          disabled = true;
+          conflict = true;
+          clearTimeout(timer);
+          const reason = response.status === 404 ? "草稿已失效" : "草稿更改冲突";
+          showStatus(statusEl, reason + "，请先复制本页更改，再重新打开草稿核对", true);
+          return;
         }
+        if (!response.ok || !payload.ok || !payload.updated_at) throw new Error("save failed");
+        setRevision(payload.updated_at);
+        acknowledged = true;
+        if (payload.rebased) verified = new Set(fields.keys());
+        for (const [name, value] of fields) confirmed.set(name, value);
+        if (beaconVersion <= sentVersion) uncertain.clear();
+        dirty = sentVersion !== version;
+        if (dirty) {
+          scheduleAutosave(manual ? 0 : 600);
+        } else {
+          const prefix = isManual ? "已快捷保存" : "已自动保存";
+          saved((prefix + " " + (payload.saved_at || "")).trim());
+        }
+      } catch (_) {
         if (disabled) return;
-        if (requestVersion === version) dirty = false;
-        const prefix = isManual ? "已快捷保存" : "已自动保存";
-        showStatus(statusEl, `${prefix} ${payload.saved_at || ""}`.trim(), false);
-        if (requestVersion !== version) scheduleAutosave(600);
-      } catch (error) {
-        if (error.name === "AbortError" || disabled) return;
+        continueUrl = null;
+        if (beaconVersion <= sentVersion) uncertain = fields;
         showStatus(statusEl, "自动保存失败，稍后重试…", true);
-        if (requestVersion === version) {
-          retryTimer = setTimeout(runAutosave, AUTOSAVE_RETRY_DELAY);
+        clearTimeout(timer);
+        timer = setTimeout(runAutosave, AUTOSAVE_RETRY_DELAY);
+      } finally {
+        clearTimeout(timeout);
+        inFlight = null;
+        // Only replay the exact action after this save succeeded. A later
+        // automatic retry must never unexpectedly publish the page.
+        if (pendingSubmit) {
+          const { submitter } = pendingSubmit;
+          pendingSubmit = null;
+          if (acknowledged) autosaveForm.requestSubmit(submitter || undefined);
+          else if (!conflict) showStatus(statusEl, "提交未执行，请在保存成功后重新提交", true);
         }
       }
     }
 
-    autosaveForm._triggerManualAutosave = () => {
+    function edited(event) {
+      pendingSubmit = null;
+      if (disabled || event.target?.type === "file") return;
+      continueUrl = null;
       version += 1;
       dirty = true;
-      runAutosave(true);
+      scheduleAutosave();
+    }
+
+    autosaveForm._triggerManualAutosave = () => {
+      if (disabled) return;
+      pendingSubmit = null;
+      continueUrl = null;
+      manual = true;
+      dirty = true;
+      version += 1;
+      runAutosave();
     };
 
     function flushAutosaveBeacon() {
-      // Best-effort flush when leaving the page or clicking "continue later".
-      if (disabled || !dirty || !endpoint || autosaveForm.dataset.submitting === "true") return;
+      if (disabled || !dirty || beaconVersion === version || !endpoint || !revision ||
+          autosaveForm.dataset.submitting === "true") return;
       const csrf = csrfToken(autosaveForm);
       if (!csrf || !navigator.sendBeacon) return;
-      const body = collectAutosaveFields(autosaveForm);
-      body.set("_autosave_full", "1");
+      const fields = changes();
+      if (!fields.size) return;
+      const body = requestBody(fields, inFlight || uncertain, true);
       body.set("csrfmiddlewaretoken", csrf);
-      if (navigator.sendBeacon(endpoint, body)) dirty = false;
+      // Queueing is not an acknowledgement. Reconcile on return, including
+      // edits restored from the browser's back/forward cache.
+      if (navigator.sendBeacon(endpoint, body)) {
+        clearTimeout(timer);
+        beaconVersion = version;
+        uncertain = fields;
+      }
     }
 
-    autosaveForm.addEventListener("input", (event) => {
-      if (event.target && (event.target.type || "").toLowerCase() === "file") return;
-      dirty = true;
-      scheduleAutosave();
+    autosaveForm.addEventListener("input", edited, true);
+    autosaveForm.addEventListener("change", edited, true);
+    // A large Markdown field can exceed the browser's beacon quota. When
+    // navigation is explicit, wait for a real acknowledgement first.
+    autosaveForm.querySelector("[data-continue-later]")?.addEventListener("click", (event) => {
+      if (!dirty || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (conflict && window.confirm("本页更改未保存。已复制需要保留的内容，确定离开吗？")) return;
+      event.preventDefault();
+      if (disabled) return;
+      pendingSubmit = null;
+      continueUrl = event.currentTarget.href;
+      runAutosave();
+    });
+    autosaveForm.addEventListener("submit", (event) => {
+      if (event.defaultPrevented) return;
+      if (conflict) {
+        event.preventDefault();
+        return;
+      }
+      if (inFlight) {
+        event.preventDefault();
+        continueUrl = null;
+        pendingSubmit = { submitter: event.submitter };
+        showStatus(statusEl, "正在等待自动保存完成后提交…");
+        return;
+      }
+      // A normal publish/media action submits the whole form, including
+      // fields a successful partial merge may not have checked.
+      if (verified && !window.confirm("草稿在其他地方有更新。继续提交会使用本页全部内容，可能覆盖其他更改。确定继续吗？")) {
+        event.preventDefault();
+        return;
+      }
+      disabled = true;
+      clearTimeout(timer);
     }, true);
-    autosaveForm.addEventListener("change", (event) => {
-      if (event.target && (event.target.type || "").toLowerCase() === "file") return;
-      dirty = true;
-      scheduleAutosave();
-    }, true);
-    // Capture phase runs before the normal submit handler / navigation starts.
-    autosaveForm.addEventListener("submit", cancelAutosave, true);
-    window.addEventListener("pagehide", flushAutosaveBeacon);
+    window.addEventListener("pagehide", () => {
+      pendingSubmit = null;
+      flushAutosaveBeacon();
+    });
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted && dirty) scheduleAutosave(0);
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") flushAutosaveBeacon();
+      else if (dirty) scheduleAutosave(0);
     });
   });
 
@@ -297,6 +434,7 @@
       if (!response.ok || !payload.ok) throw new Error(payload.error || "生成失败");
       if (kind === "tags") output.value = payload.tags.join(", ");
       else output.value = payload.summary;
+      output.dispatchEvent(new Event("input", { bubbles: true }));
       showStatus(status, "已生成，请核对后保存");
     } catch (error) { showStatus(status, error.message || "生成失败", true); }
   }

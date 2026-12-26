@@ -10,4 +10,8 @@
 
 验证：`python manage.py test posts.test_public_language`。测试覆盖切换持久化、搜索参数、全部主要前台页面、原文保留、日期、CSRF、跳转安全和后台语言隔离。
 
-中文使用本地 Noto Sans SC 可变字体，许可证和来源见 `static/fonts/noto-sans-sc/`。界面子集约 67 KiB，常用汉字子集约 1.8 MiB，按字符需求加载并缓存；其余字符使用系统后备字体。更新中文文案后，可用 `scripts/build_chinese_font.py` 从官方源字体重新生成子集及 CSS。构建依赖 fonttools 和 brotli，运行站点无需安装它们。
+中文使用本地 Noto Sans SC 可变字体，许可证和原始字体校验值见 `static/fonts/noto-sans-sc/`。界面子集包含翻译和公开页面中的固定文字，包括日期、阅读时间和 404 提示。其余常用汉字和标点单独按需加载，未覆盖的字符使用系统后备字体。
+
+更新中文界面文案后，使用与 `SOURCE.txt` 中 SHA-256 一致的原版可变字体运行 `python scripts/build_chinese_font.py path/to/NotoSansSC-variable.ttf`。将两份 WOFF2 与 `static/css/chinese-font.css` 一起提交，部署时沿用现有的 `collectstatic`。本次字库使用 fonttools 4.69.1 和 brotli 1.2.1 构建，运行站点无需安装它们。
+
+文章和项目详情根据净化后的正文决定是否加载 KaTeX。修改 `static/js/article.js` 的公式分隔符时，同步检查 `posts/utils.py` 中的 `needs_katex`。后台允许在编辑过程中随时新增公式，始终保留预览所需的 KaTeX 资源。

@@ -10,6 +10,7 @@ import sys
 
 from fontTools import subset
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.woff2 import WOFF2FlavorData
 
 
 def ranges(points):
@@ -22,13 +23,27 @@ def ranges(points):
     return ','.join(f'U+{a:X}' if a == b else f'U+{a:X}-{b:X}' for a, b in groups)
 
 
+def interface_codepoints(root):
+    """Include literal UI text such as dates, reading time and the 404 page."""
+    templates = root / 'templates'
+    sources = [
+        root / 'locale/zh_Hans/LC_MESSAGES/django.po',
+        root / 'posts/templatetags/public_i18n.py',
+        *templates.glob('*.html'),
+        *(templates / '_includes').glob('*.html'),
+    ]
+    # The standalone 500 page uses system fonts, not the public stylesheet.
+    messages = (path.read_text(encoding='utf-8') for path in sources if path.name != '500.html')
+    return {ord(char) for char in re.findall(r'[\u3000-\u9fff\uff00-\uffef]', ''.join(messages))}
+
+
 def build(source):
     root = Path(__file__).resolve().parents[1]
     destination = root / 'static/fonts/noto-sans-sc'
     destination.mkdir(parents=True, exist_ok=True)
-    supported = set(TTFont(source).getBestCmap())
-    catalog = (root / 'locale/zh_Hans/LC_MESSAGES/django.po').read_text(encoding='utf-8')
-    core = {ord(c) for c in re.findall(r'[\u3000-\u9fff\uff00-\uffef]', catalog + '中')}
+    with TTFont(source) as font:
+        supported = set(font.getBestCmap())
+    core = interface_codepoints(root)
     common = set(range(0x3000, 0x3040)) | set(range(0xff00, 0xffef))
     for first in range(0xa1, 0xf8):
         for second in range(0xa1, 0xff):
@@ -41,10 +56,23 @@ def build(source):
         font = TTFont(source, recalcTimestamp=False)
         options = subset.Options()
         options.flavor = 'woff2'
+        # Match the shipped font's metadata, spacing and punctuation variants
+        # even when fontTools changes its subset defaults.
+        options.name_IDs = [0, 1, 2, 3, 4, 5, 6, 17]
+        options.drop_tables.append('BASE')
+        options.layout_features = [feature for feature in options.layout_features if feature != 'palt']
+        options.retain_all_variation_sequences = True
         sub = subset.Subsetter(options=options)
         sub.populate(unicodes=points)
         sub.subset(font)
+        # OpenType stores a repeated trailing advance once. Group full-width
+        # glyphs at the end, keeping .notdef first and preserving glyph mappings.
+        first, *glyphs = font.getGlyphOrder()
+        em = font['head'].unitsPerEm
+        glyphs.sort(key=lambda glyph: font['hmtx'][glyph][0] == font['vmtx'][glyph][0] == em)
+        font.reorderGlyphs([first, *glyphs])
         font.flavor = 'woff2'
+        font.flavorData = WOFF2FlavorData(transformedTables={'glyf', 'loca', 'hmtx'})
         output = destination / f'{name}.woff2'
         font.save(output)
         css.append('@font-face {\n  font-family: "TechBlog Chinese";\n'
@@ -59,7 +87,7 @@ def build(source):
         f'Source TTF SHA-256: {hashlib.sha256(source.read_bytes()).hexdigest()}\n'
         'Subsets: current Chinese interface characters; remaining GB2312 Chinese characters and punctuation.\n'
         'Other glyphs use the platform fallback. Latin and code fonts are unchanged.\n'
-        'Rebuild with scripts/build_chinese_font.py after updating the interface catalog.\n', encoding='utf-8')
+        'Rebuild with scripts/build_chinese_font.py after changing translations or public UI text.\n', encoding='utf-8')
 
 
 if __name__ == '__main__':

@@ -12,12 +12,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from itertools import islice
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from django.conf import settings
 from django.core.files.storage import FileSystemStorage
-from django.db.models import Q
+from django.db.models import Count, Q
 
 DRAFT_PREFIX = "drafts/"
 DRAFT_MEDIA_URL_PREFIX = "/admin/draft-media/"
@@ -207,19 +208,51 @@ def _rewrite_text_urls(text: str, mapping: dict[str, str]) -> str:
     return text
 
 
-def _referenced_by_other_published_post(post_pk: int, name: str, literals: set[str]) -> bool:
+def _matching_names(queryset, predicates: dict[str, Q]) -> set[str]:
+    """Evaluate the database's own equality and substring rules without fetching bodies."""
+    if len(predicates) == 1:
+        name, condition = next(iter(predicates.items()))
+        return {name} if queryset.filter(condition).exists() else set()
+    counts = queryset.aggregate(**{
+        f"match_{i}": Count("pk", filter=condition)
+        for i, condition in enumerate(predicates.values())
+    })
+    return {name for i, name in enumerate(predicates) if counts[f"match_{i}"]}
+
+
+def _shared_inline_names(post_pk: int, candidates: set[str], literals_by_name: dict[str, set[str]]) -> set[str]:
+    """Resolve all public references before moving any files."""
     from .models import Post, ProjectMedia
 
-    query = Q()
-    for literal in literals:
-        for field in _MEDIA_FIELDS:
-            query |= Q(**{f"{field}__contains": literal})
     others = Post.objects.filter(published=True).exclude(pk=post_pk)
-    if others.filter(query).exists():
-        return True
-    if others.filter(project_cover=name).exists():
-        return True
-    return ProjectMedia.objects.filter(project__published=True, file=name).exclude(project_id=post_pk).exists()
+    media = ProjectMedia.objects.filter(project__published=True).exclude(project_id=post_pk)
+    urls = (
+        (name, literal)
+        for name in candidates
+        for literal in literals_by_name.get(name, set()) | {_url_for_storage_name(name)}
+    )
+    shared = set()
+    # Limit URL variants, not just filenames. Each literal needs four LIKE
+    # parameters and at most one cover, below SQLite's 999-parameter limit
+    # even if a single path appears with many different encodings.
+    while batch := list(islice(urls, 100)):
+        predicates = {}
+        for name, literal in batch:
+            if name in shared:
+                continue
+            if name not in predicates:
+                predicates[name] = Q(project_cover=name)
+            for field in _MEDIA_FIELDS:
+                predicates[name] |= Q(**{f"{field}__contains": literal})
+        if not predicates:
+            continue
+        shared.update(_matching_names(others, predicates))
+        remaining = predicates.keys() - shared
+        if remaining:
+            shared.update(_matching_names(
+                media.filter(file__in=remaining), {name: Q(file=name) for name in remaining},
+            ))
+    return shared
 
 
 def publish_post_media(post) -> bool:
@@ -255,7 +288,7 @@ def publish_post_media(post) -> bool:
         for _literal, relative in _draft_urls_in_text(text):
             move_name(DRAFT_PREFIX + relative)
 
-    media_rows = list(ProjectMedia.objects.filter(project_id=post.pk))
+    media_rows = ProjectMedia.objects.filter(project_id=post.pk).only("file")
     for row in media_rows:
         old_name = normalize_media_name(row.file.name)
         new_name = move_name(old_name)
@@ -295,10 +328,10 @@ def privatize_post_media(post) -> bool:
     by this post moves unless another published post still references the same
     public URL.
     """
-    from .models import Post, ProjectMedia
+    from .models import ProjectMedia
 
     fields = {name: getattr(post, name) or "" for name in _MEDIA_FIELDS}
-    media_rows = list(ProjectMedia.objects.filter(project_id=post.pk))
+    media_rows = list(ProjectMedia.objects.filter(project_id=post.pk).only("file"))
     known: set[str] = set()
     for row in media_rows:
         if row.file and row.file.name:
@@ -312,11 +345,9 @@ def privatize_post_media(post) -> bool:
         for literal, relative in _public_urls_in_text(text):
             literals_by_name.setdefault(normalize_media_name(relative), set()).add(literal)
 
+    public = _public_storage()
     to_move: set[str] = set()
-    for name in known:
-        if not name.startswith(DRAFT_PREFIX):
-            to_move.add(name)
-    for name, literals in literals_by_name.items():
+    for name in literals_by_name:
         if name in known:
             continue
         is_inline_asset = name.startswith("posts/") or (
@@ -324,11 +355,9 @@ def privatize_post_media(post) -> bool:
         )
         if not is_inline_asset:
             continue
-        if not _public_storage().exists(name):
+        if not public.exists(name):
             continue
-        canonical = _url_for_storage_name(name)
-        if not _referenced_by_other_published_post(post.pk, name, literals | {canonical}):
-            to_move.add(name)
+        to_move.add(name)
 
     # Also private-ize leftover inline files under the post's own slug directory
     # (for example, an image removed from the body before withdrawing), including
@@ -349,11 +378,13 @@ def privatize_post_media(post) -> bool:
                 continue
             rel_part = path.relative_to(base_dir).as_posix()
             name = f"{prefix}/{rel_part}"
-            if name in known or name in to_move:
-                continue
-            literals = literals_by_name.get(name, set()) | {_url_for_storage_name(name)}
-            if not _referenced_by_other_published_post(post.pk, name, literals):
+            if name not in known:
                 to_move.add(name)
+
+    if to_move:
+        to_move.difference_update(_shared_inline_names(post.pk, to_move, literals_by_name))
+    # Owned media and covers retain their existing unconditional move policy.
+    to_move.update(name for name in known if not name.startswith(DRAFT_PREFIX))
 
     moved: dict[str, str] = {}
     url_map: dict[str, str] = {}
