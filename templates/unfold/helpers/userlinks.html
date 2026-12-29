@@ -3,11 +3,12 @@
 {% if not is_popup %}
     <div class="flex flex-row gap-2.5 items-center ml-auto">
         {% if not theme %}
+            {# Bind to Unfold's persisted state even when its JS lacks switchTheme(). #}
             <div class="admin-theme-switch" role="group" aria-label="界面主题模式" data-admin-theme-toggle>
                 <button
                     type="button"
                     class="admin-theme-option admin-theme-option-light"
-                    x-on:click="switchTheme('light')"
+                    x-on:click="adminTheme = 'light'"
                     title="切换为浅色模式"
                     aria-label="切换为浅色模式"
                 >
@@ -19,7 +20,7 @@
                 <button
                     type="button"
                     class="admin-theme-option admin-theme-option-dark"
-                    x-on:click="switchTheme('dark')"
+                    x-on:click="adminTheme = 'dark'"
                     title="切换为深色模式"
                     aria-label="切换为深色模式"
                 >

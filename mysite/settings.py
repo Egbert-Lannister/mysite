@@ -210,6 +210,9 @@ UNFOLD = {
         lambda request: static("css/chinese-font.css"),
         lambda request: static("admin/theme.css") + "?v=20261226-hints",
     ],
+    "SCRIPTS": [
+        lambda request: static("admin/theme-preference.js"),
+    ],
     "DASHBOARD_CALLBACK": "mysite.admin_config.dashboard_callback",
     "BORDER_RADIUS": "8px",
     "SHOW_HISTORY": True,

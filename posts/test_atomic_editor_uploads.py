@@ -583,6 +583,11 @@ class ImageUploadHardeningAndFullscreenTests(AtomicEditorUploadBase):
         ):
             response = self.client.get(url)
             self.assertEqual(response.status_code, 200)
-            self.assertContains(response, "data-admin-theme-toggle")
-            self.assertContains(response, "switchTheme('light')")
-            self.assertContains(response, "switchTheme('dark')")
+            self.assertContains(response, static("admin/theme-preference.js"))
+            self.assertContains(response, "data-admin-theme-toggle", count=1)
+            # Unfold's sidebar has separate theme controls. Check the header itself.
+            header = response.content.decode().split("data-admin-theme-toggle", 1)[1]
+            toggle = header.split("</div>", 1)[0]
+            for mode in ("light", "dark"):
+                handler = f"adminTheme = '{mode}'"
+                self.assertIn(f'x-on:click="{handler}"', toggle)
