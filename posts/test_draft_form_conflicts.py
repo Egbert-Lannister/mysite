@@ -6,6 +6,7 @@ from unittest.mock import patch
 from django.test import Client
 from django.urls import reverse
 
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, UploadDraft
 from .test_upload_draft_persistence import (
     UploadDraftPersistenceBase,
@@ -104,10 +105,11 @@ class DraftFormConflictTests(UploadDraftPersistenceBase):
         )
 
     def test_stale_media_action_preserves_cover_and_newer_body(self):
-        url = self.upload_project_zip(
+        url = create_legacy_project_draft(
+            self,
             "---\ntitle: Report\ncategory: projects\n---\n# Overview\n\nInitial body",
             [("cover.png", png_bytes())],
-        ).url
+        )
         data, revision = self.open_editor(self.client, url)
         media = data["project_media"][0]
         cover = self.client.post(url, project_payload(

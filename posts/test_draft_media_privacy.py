@@ -19,6 +19,7 @@ from django.utils import timezone
 from PIL import Image
 
 from .admin_uploads import ARTICLE_SESSION_KEY, PROJECT_SESSION_KEY
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, ProjectMedia, compute_content_hash
 from .services import process_markdown_content
 from .storage import (
@@ -144,16 +145,6 @@ class DraftMediaPrivacyBase(TestCase):
             ),
         })
         self.remember_staging(ARTICLE_SESSION_KEY)
-        return response
-
-    def upload_project_zip(self, md, assets=()):
-        response = self.client.post(reverse("admin_project_upload"), {
-            "import_mode": "markdown",
-            "upload_file": SimpleUploadedFile(
-                "project.zip", zip_bytes([("project.md", md), *assets]), content_type="application/zip",
-            ),
-        })
-        self.remember_staging(PROJECT_SESSION_KEY)
         return response
 
     def upload_html_zip(self, html, assets=()):
@@ -553,12 +544,11 @@ class StructuredProjectDraftMediaTests(DraftMediaPrivacyBase):
             "# Overview\n\n"
             "![overview](overview.png)\n"
         )
-        response = self.upload_project_zip(md, [
+        create_legacy_project_draft(self, md, [
             ("overview.png", png_bytes("red")),
             ("method.png", png_bytes("green")),
             ("videos/demo.mp4", b"fake-video-bytes"),
         ])
-        self.assertEqual(response.status_code, 302)
         data = self.client.session[PROJECT_SESSION_KEY]
         items = {item["filename"]: item for item in data["project_media"]}
         # Set the overview image as cover (it is not included as ProjectMedia).
@@ -704,7 +694,7 @@ class StructuredProjectDraftMediaTests(DraftMediaPrivacyBase):
         self.assertIn("/media/" + video.file.name, post.project_experiments)
 
     def test_standard_admin_adds_cover_and_media_to_draft_as_private_files(self):
-        self.client.get(reverse("admin_project_upload_blank"))
+        create_legacy_project_draft(self)
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), structured_payload(
             data, title="Admin Draft", slug="admin-draft", content="Draft overview", action="draft",

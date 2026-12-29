@@ -207,6 +207,7 @@ class Post(models.Model):
     )
     PROJECT_CONTENT_MODE_CHOICES = (
         ("structured", "结构化论文式项目页"),
+        ("markdown", "Markdown 项目正文"),
         ("html", "安全清理的 HTML 项目页"),
     )
     project_content_mode = models.CharField(

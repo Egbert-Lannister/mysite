@@ -23,6 +23,8 @@
 			<a href="{% url 'posts:series_list' %}"><span><strong>{% translate "Series" %}</strong><small>{% translate "Guided reading paths" %}</small></span><span aria-hidden="true">↗</span></a>
 		</nav>
 	</section>
+	{% elif posts %}
+	<header class="home-empty"><p class="page-eyebrow">TechBlog</p><h1>{% translate "Projects" %}</h1></header>
 	{% else %}
 	<header class="home-empty"><p class="page-eyebrow">TechBlog</p><h1>{% translate "Engineering, research, and notes." %}</h1>{% include "_includes/empty_state.html" with empty_title="No articles yet" empty_message="Published engineering, research, and notes will appear here." %}</header>
 	{% endif %}
@@ -49,7 +51,7 @@
 	{% if posts or featured_series %}<div class="home-lower{% if not posts %} home-lower-series-only{% elif not featured_series %} home-lower-writing-only{% endif %}">
 		{% if posts %}
 		<section class="home-writing" aria-labelledby="latest-writing-heading">
-			<header class="home-subsection-header"><h2 id="latest-writing-heading">{% translate "Latest writing" %}</h2><a href="{% url 'posts:engineering_list' %}" class="text-link">{% translate "Browse articles" %} <span aria-hidden="true">→</span></a></header>
+			<header class="home-subsection-header"><h2 id="latest-writing-heading">{% translate "Recently published" %}</h2><a href="{% url 'posts:search' %}" class="text-link">{% translate "Search the archive" %} <span aria-hidden="true">→</span></a></header>
 			<div>{% for post in posts %}{% include "_includes/post_card.html" %}{% endfor %}</div>
 		</section>
 		{% endif %}

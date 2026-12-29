@@ -141,7 +141,7 @@ msgstr "已完成"
 msgid "Archived"
 msgstr "已归档"
 
-msgid "Latest writing"
+msgid "Recently published"
 msgstr "最新发布"
 
 msgid "Browse articles"

@@ -35,11 +35,11 @@
 		</div>
 		<aside class="project-hero-facts" aria-label="{% translate "Project facts" %}">
 			<p>{% translate "Project file" %}</p>
-			<dl><div><dt>{% translate "Status" %}</dt><dd>{% include "_includes/status.html" with item=project %}</dd></div><div><dt>{% translate "Updated" %}</dt><dd><time datetime="{{ project.date|date:'c' }}">{{ project.date|display_date:"short" }}</time></dd></div><div><dt>{% translate "Format" %}</dt><dd>{% if is_html_project %}{% translate "HTML package" %}{% else %}{% translate "Research report" %}{% endif %}</dd></div></dl>
+			<dl><div><dt>{% translate "Status" %}</dt><dd>{% include "_includes/status.html" with item=project %}</dd></div><div><dt>{% translate "Updated" %}</dt><dd><time datetime="{{ project.date|date:'c' }}">{{ project.date|display_date:"short" }}</time></dd></div><div><dt>{% translate "Format" %}</dt><dd>{% if is_html_project %}{% translate "HTML package" %}{% elif is_structured_project %}{% translate "Research report" %}{% else %}Markdown{% endif %}</dd></div></dl>
 		</aside>
 	</header>
 
-	{% if not is_html_project %}<nav class="project-paper-nav" aria-label="{% translate "Project report sections" %}">
+	{% if is_structured_project %}<nav class="project-paper-nav" aria-label="{% translate "Project report sections" %}">
 		<a href="#project-overview"><span>01</span>{% translate "Overview" %}</a>
 		{% if method_html or method_media_rows or framework_media_rows %}<a href="#project-method"><span>02</span>{% translate "Method" %}</a>{% endif %}
 		{% if experiments_html or media_sections %}<a href="#project-experiments"><span>03</span>{% translate "Experiments" %}</a>{% endif %}
@@ -56,6 +56,8 @@
 
 	{% if is_html_project %}
 	<div class="project-custom-content article-content">{{ html|safe }}</div>
+	{% elif not is_structured_project %}
+	<div class="project-prose article-content mx-auto mt-12">{{ html|safe }}</div>
 	{% else %}
 	<div class="project-paper">
 		<section id="project-overview" class="project-paper-section" aria-labelledby="project-overview-heading">

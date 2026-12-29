@@ -23,6 +23,7 @@ from PIL import Image
 
 from . import admin_uploads
 from .admin_uploads import ARTICLE_SESSION_KEY, PROJECT_SESSION_KEY, cleanup_upload_staging
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, UploadDraft
 
 
@@ -253,7 +254,9 @@ class UploadDraftCreationTests(UploadDraftPersistenceBase):
         self.assertEqual(project_row.owner_id, self.user.pk)
         self.assertEqual(project_row.kind, UploadDraft.KIND_PROJECT)
         self.assertEqual(project_row.title, "Persisted Project")
-        self.assertEqual(project_row.data["project_media"][0]["path"], "content/figure.png")
+        self.assertEqual(project_row.data["assets"][0]["path"], "content/figure.png")
+        self.assertEqual(project_row.data["project_media"], [])
+        self.assertEqual(project_row.data["project_content_mode"], "markdown")
 
     def test_blank_article_and_project_and_html_upload_also_persist(self):
         self.client.get(reverse("admin_upload_blank"))
@@ -313,7 +316,7 @@ class PreviewPersistenceTests(UploadDraftPersistenceBase):
             "---\ntitle: Original Project\ncategory: projects\n---\n"
             "# Overview\n\n![overview](overview.png)\n"
         )
-        self.upload_project_zip(md, [
+        create_legacy_project_draft(self, md, [
             ("overview.png", png_bytes("red")),
             ("method.png", png_bytes("green")),
         ])
@@ -472,7 +475,7 @@ class CrossSessionPersistenceTests(UploadDraftPersistenceBase):
             "project_method: |\n  ![method](method.png)\n---\n"
             "# Overview\n\n![overview](overview.png)\n"
         )
-        self.upload_project_zip(md, [
+        create_legacy_project_draft(self, md, [
             ("overview.png", png_bytes("red")),
             ("method.png", png_bytes("green")),
         ])
@@ -794,7 +797,8 @@ class AutosaveEndpointTests(UploadDraftPersistenceBase):
                 self.assertEqual(row.data["title"], "")
 
     def test_versioned_project_unchecks_media_and_preserves_omitted_fields(self):
-        self.upload_project_zip(
+        create_legacy_project_draft(
+            self,
             "---\ntitle: Study\ncategory: projects\n---\n# Study\n\nOverview",
             [("first.png", png_bytes()), ("second.png", png_bytes("red"))],
         )
@@ -910,7 +914,7 @@ class AutosaveEndpointTests(UploadDraftPersistenceBase):
             "---\ntitle: Autosave Project\ncategory: projects\n---\n"
             "# Overview\n\n![figure](figure.png)\n"
         )
-        self.upload_project_zip(md, [("figure.png", png_bytes("green")), ("other.png", png_bytes("red"))])
+        create_legacy_project_draft(self, md, [("figure.png", png_bytes("green")), ("other.png", png_bytes("red"))])
         data = self.client.session[PROJECT_SESSION_KEY]
         token = data["editor_token"]
         items = data["project_media"]

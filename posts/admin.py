@@ -193,11 +193,18 @@ class PostAdminForm(forms.ModelForm):
 class ProjectMediaInline(StackedInline):
     model = ProjectMedia
     form = ProjectMediaModelForm
-    extra = 1
+    extra = 0
     fields = ("file", "width", "height", "file_size", "kind", "section", "title", "group_name", "description", "order")
     readonly_fields = ("width", "height", "file_size")
     verbose_name = "图片 / 视频"
     verbose_name_plural = "05 · 实验图片与视频（尺寸自动识别，按实验组和顺序排版）"
+
+    def formfield_for_choice_field(self, db_field, request, **kwargs):
+        if db_field.name == "kind":
+            # Unfold omits the blank option. Match the browser's first choice
+            # so an untouched extra row (including an older tab) stays empty.
+            kwargs.setdefault("initial", ProjectMedia.KIND_IMAGE)
+        return super().formfield_for_choice_field(db_field, request, **kwargs)
 
 
 @admin.register(Post)
@@ -352,16 +359,31 @@ class ProjectAdmin(PostAdmin):
     )
 
     def get_fieldsets(self, request, obj=None):
-        fieldsets = list(super().get_fieldsets(request, obj))
-        if not obj or obj.project_content_mode != "html":
-            return fieldsets
-        result = []
-        for title, options in fieldsets:
-            if title.startswith("06 ·"):
-                result.append(("HTML 项目正文", {**options, "description": "来自安全 HTML ZIP 导入；公开渲染前会再次清理。"}))
-            elif not title.startswith("07 ·") and not title.startswith("08 ·"):
-                result.append((title, options))
-        return result
+        if not obj or obj.project_content_mode == "structured":
+            return super().get_fieldsets(request, obj)
+        html = obj.project_content_mode == "html"
+        return [
+            ("基本信息", {"fields": ("title", "slug", "description", "project_status")}),
+            ("项目链接", {"fields": ("github_url", "demo_url", "paper_url")}),
+            ("技术栈与标签", {"fields": ("project_tech_stack", "tags")}),
+            ("HTML 项目正文" if html else "Markdown 正文", {
+                "fields": ("content",), "classes": ("wide",),
+                "description": "HTML 正文会在保存和展示前清理。" if html else "支持 Markdown、图片、代码与数学公式。",
+            }),
+            ("项目封面（可选）", {"fields": ("project_cover",)}),
+            *([] if html else [("系列设置", {"fields": ("series", "series_order"), "classes": ("collapse",)})]),
+            ("发布设置", {"fields": ("date", "published", "project_featured")}),
+            ("系统信息", {
+                "fields": ("project_content_mode", "content_hash", "created_at", "updated_at"),
+                "classes": ("collapse",),
+            }),
+        ]
+
+    def get_inlines(self, request, obj):
+        # Package media are referenced in the body, outside the legacy gallery.
+        if obj is not None and obj.project_content_mode != "structured":
+            return ()
+        return super().get_inlines(request, obj)
 
     @display(description="项目状态")
     def display_project_status(self, obj):

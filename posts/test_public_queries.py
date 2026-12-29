@@ -29,7 +29,7 @@ class PublicQueryTests(TestCase):
 
         home = self.client.get(reverse("posts:index"))
         self.assertEqual(home.context["lead_post"], latest)
-        self.assertEqual(home.context["posts"], tied[:6])
+        self.assertEqual(home.context["posts"], [project, *tied[:5]])
         self.assertEqual(list(LatestPostsFeed().items()), [latest, project, *tied[:28]])
         url = reverse("posts:notes_list")
         first = self.client.get(url, {"page": "invalid"}).context["posts"]

@@ -20,6 +20,7 @@ from .admin_uploads import (
     ARTICLE_SESSION_KEY,
     PROJECT_SESSION_KEY,
 )
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, UploadDraft
 from .storage import media_storage, privatize_post_media, publish_post_media
 from .test_upload_draft_persistence import project_payload
@@ -462,7 +463,8 @@ class ImageUploadHardeningAndFullscreenTests(AtomicEditorUploadBase):
         self.assertEqual(row.data["image_count"], 1)
 
     def test_cross_editor_preview_url_is_normalized_on_project_publish(self):
-        data = self.blank_project()
+        create_legacy_project_draft(self)
+        data = self.client.session[PROJECT_SESSION_KEY]
         token = data["editor_token"]
         upload = self.client.post(
             reverse("admin_project_upload_inline_image"),
@@ -515,7 +517,8 @@ class ImageUploadHardeningAndFullscreenTests(AtomicEditorUploadBase):
         self.assertFalse((self.media_root / relative).exists())
 
     def test_project_preview_renders_thumbnails_metadata_and_fullscreen_controls(self):
-        data = self.blank_project()
+        create_legacy_project_draft(self)
+        data = self.client.session[PROJECT_SESSION_KEY]
         token = data["editor_token"]
         payload = project_payload(
             data,

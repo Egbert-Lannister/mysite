@@ -19,6 +19,7 @@ from django.utils import timezone, translation
 from PIL import Image
 
 from .admin_uploads import PROJECT_SESSION_KEY
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, ProjectMedia
 from .project_layout import build_media_sections, layout_media_group
 from .templatetags.english_dates import english_date
@@ -144,9 +145,8 @@ class ResearchWorkflowTests(TestCase):
         self.assertNotContains(response, "alert(9)")
         self.assertNotContains(response, "onerror=")
 
-    def test_manual_editor_exposes_structured_sections_and_persists_them(self):
-        self.client.get(reverse("admin_project_upload_blank"))
-        editor = self.client.get(reverse("admin_project_upload_preview"))
+    def test_existing_structured_draft_keeps_its_sections(self):
+        editor = self.client.get(create_legacy_project_draft(self))
         for field in ("id_content", "id_project_method", "id_project_experiments", "id_project_conclusion"):
             self.assertContains(editor, field)
         for text in ("01 · 基本信息", "05 · 媒体与自动布局", "06 · Overview", "07 · Method", "08 · Experiments", "由 Overview 生成摘要"):
@@ -187,6 +187,8 @@ class ResearchWorkflowTests(TestCase):
         self.assertContains(page, 'name="upload_file"', count=1)
         self.assertContains(page, 'accept=".zip,.md"')
         self.assertContains(page, reverse("admin_project_upload_blank"))
+        self.assertContains(page, "从空白项目开始")
+        self.assertNotContains(page, "手动结构化创建")
         self.assertNotIn(PROJECT_SESSION_KEY, self.client.session)
 
     @override_settings(FILE_UPLOAD_MAX_MEMORY_SIZE=1)
@@ -267,7 +269,100 @@ class ResearchWorkflowTests(TestCase):
                 if data["staging_dir"]:
                     self.addCleanup(shutil.rmtree, data["staging_dir"], ignore_errors=True)
                 self.assertEqual(data["mode"], "project_upload")
+                self.assertEqual(data["project_content_mode"], "markdown")
                 self.assertIn("Body", data["content"])
+
+    def assert_single_editor(self, page):
+        self.assertTemplateUsed(page, "admin/upload_preview.html")
+        self.assertContains(page, 'id="id_content"', count=1)
+        self.assertContains(page, reverse("admin_project_upload_inline_image"))
+        self.assertContains(page, reverse("admin_project_upload_autosave"))
+        for text in ("data-atomic-editor-form", "实时预览", "标签页全屏", "生成摘要建议",
+                     "id_github_url", "id_project_status", "id_series", "发布项目"):
+            self.assertContains(page, text)
+        for text in ("id_project_method", "id_project_experiments", "id_new_media_files",
+                     "媒体与自动布局", "id_category", "06 · Overview"):
+            self.assertNotContains(page, text)
+
+    def test_blank_project_uses_article_editor_and_project_autosave(self):
+        url = self.client.get(reverse("admin_project_upload_blank")).url
+        page = self.client.get(url)
+        self.assert_single_editor(page)
+        token = page.context["data"]["editor_token"]
+        fields = {
+            "editor_token": token, "title": "Online project", "project_status": "active",
+            "content": "## 自定义章节\n\n**重点**", "github_url": "https://github.com/example/repo",
+            "project_tech_stack": "Python, Django", "project_featured": "1",
+        }
+        autosave = self.client.post(reverse("admin_project_upload_autosave"), {
+            **fields, "_autosave_revision": page.wsgi_request.autosave_revision,
+        })
+        self.assertTrue(autosave.json()["ok"])
+        reopened = self.client.get(url)
+        self.assertContains(reopened, "<strong>重点</strong>")
+        self.assertContains(reopened, fields["github_url"])
+        save = self.client.post(url, {
+            **fields, "action": "publish", "_draft_revision": autosave.json()["updated_at"],
+            "category": "notes", "project_method": "Ignored",
+        })
+        project = Post.objects.get(title=fields["title"])
+        self.assertEqual(project.category, "projects")
+        self.assertEqual(project.project_content_mode, "markdown")
+        self.assertEqual(project.project_method, "")
+        self.assertTrue(project.project_featured)
+        self.assertEqual(project.github_url, fields["github_url"])
+        self.assertEqual(project.content, fields["content"])
+        self.assertRedirects(save, reverse("admin:posts_project_change", args=[project.pk]))
+        edit = self.client.get(save.url)
+        self.assertContains(edit, "Markdown 正文")
+        self.assertNotContains(edit, "id_project_method")
+        public = self.client.get(project.get_absolute_url())
+        self.assertContains(public, "<strong>重点</strong>")
+        self.assertContains(public, fields["github_url"])
+        self.assertNotContains(public, "01 / Overview")
+        self.assertNotContains(public, "project-paper-nav")
+        self.assertIn(project, self.client.get(reverse("posts:index")).context["posts"])
+
+    def test_project_zip_inline_media_follow_edited_body_and_stay_private_in_drafts(self):
+        md = (
+            "---\ntitle: My project\nseries: Guides\nseries_order: 2\n"
+            "project_method: More details\n---\n"
+            "![shot](assets/shot.png)\n\n[demo](assets/demo.mp4)\n\n[old](old.mp4)"
+        )
+        upload = self.client.post(reverse("admin_project_upload"), {
+            "import_mode": "markdown",
+            "upload_file": project_zip({
+                "sample/project.md": md, "sample/assets/shot.png": png_bytes(),
+                "sample/assets/demo.mp4": b"demo", "sample/old.mp4": b"old",
+            }),
+        })
+        self.assertEqual(upload.status_code, 302)
+        data = self.client.session[PROJECT_SESSION_KEY]
+        self.addCleanup(shutil.rmtree, data["staging_dir"], ignore_errors=True)
+        page = self.client.get(upload.url)
+        self.assert_single_editor(page)
+        self.assertContains(page, "More details")
+        self.assertIn("/admin/project-upload/asset/", page.context["preview_html"])
+        changed = data["content"].replace("[old](old.mp4)", "[again](assets/demo.mp4)")
+        save = self.client.post(upload.url, {
+            "title": data["title"], "editor_token": data["editor_token"], "action": "draft",
+            "content": changed, "project_status": "active", "series": data["series"],
+            "series_order": data["series_order"],
+        })
+        self.assertEqual(save.status_code, 302)
+        project = Post.objects.get(title=data["title"])
+        self.assertFalse(project.published)
+        self.assertEqual(project.series.title, "Guides")
+        self.assertEqual(project.series_order, 2)
+        self.assertIn("## Method\n\nMore details", project.content)
+        self.assertNotIn("/admin/project-upload/asset/", project.content)
+        self.assertIn("/admin/draft-media/posts/", project.content)
+        video = project.project_media.get()
+        self.assertEqual(video.kind, "video")
+        self.assertIn("/admin/draft-media/projects/", video.file.url)
+        self.assertEqual(project.content.count(video.file.url), 2)
+        self.assertFalse(any(self.media_root.rglob("*.mp4")))
+        self.assertNotContains(self.client.get(reverse("posts:index")), data["title"])
 
     def test_auto_rejects_ambiguous_broken_and_incomplete_packages_without_a_draft(self):
         for file, error in (

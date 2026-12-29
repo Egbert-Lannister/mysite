@@ -135,8 +135,18 @@ def _annotated_series_queryset():
 
 
 def index(request):
-    articles = latest_published(Post.objects.exclude(category="projects"), 7)
-    post_list = list(_cards(articles, articles_only=True))
+    # Keep the lead article independent of project activity. Only the lead
+    # itself is omitted from the chronological list below the selected work.
+    lead_post = (
+        latest_published(Post.objects.exclude(category="projects"), 1)
+        .select_related("series")
+        .only(*_CARD_FIELDS, "series_id", "series__title", "series__slug")
+        .first()
+    )
+    recent = Post.objects.all()
+    if lead_post:
+        recent = recent.exclude(pk=lead_post.pk)
+    post_list = list(_cards(latest_published(recent, 6)))
     projects = list(
         selected_projects(3)
         .only(*_CARD_FIELDS, *_PROJECT_CARD_FIELDS)
@@ -146,8 +156,8 @@ def index(request):
     featured_series = _annotated_series_queryset().filter(is_featured=True).order_by("order")[:3]
 
     return render(request, "index.html", {
-        "lead_post": post_list[0] if post_list else None,
-        "posts": post_list[1:],
+        "lead_post": lead_post,
+        "posts": post_list,
         "projects": projects,
         "featured_series": featured_series,
     })
@@ -333,6 +343,7 @@ def post_detail(request, slug: str):
 def project_detail(request, slug: str):
     project = get_object_or_404(Post, slug=slug, category="projects", published=True)
     is_html_project = project.project_content_mode == "html"
+    is_structured_project = project.project_content_mode == "structured"
     method_media = []
     framework_media = []
     sections = []
@@ -341,22 +352,20 @@ def project_detail(request, slug: str):
 
     if is_html_project:
         html = render_public_project_html(project.content)
-        hero_media = None
-        if project.project_cover:
-            hero_media = {"url": project.project_cover.url, "title": gettext("Cover: %(title)s") % {"title": project.title}, "description": project.description}
     else:
-        media = list(project.project_media.all())
         html, toc_items = render_markdown_with_toc(project.content)
+    hero_media = None
+    if project.project_cover:
+        hero_media = {"url": project.project_cover.url, "title": gettext("Cover: %(title)s") % {"title": project.title}, "description": project.description}
+    if is_structured_project:
+        media = list(project.project_media.all())
         method_html = render_markdown_with_toc(project.project_method)[0] if project.project_method.strip() else ""
         experiments_html = render_markdown_with_toc(project.project_experiments)[0] if project.project_experiments.strip() else ""
         conclusion_html = render_markdown_with_toc(project.project_conclusion)[0] if project.project_conclusion.strip() else ""
         method_media = [item for item in media if item.section == "method"]
         framework_media = [item for item in media if item.section == "framework"]
         sections = build_media_sections(media)
-        hero_media = None
-        if project.project_cover:
-            hero_media = {"url": project.project_cover.url, "title": gettext("Cover: %(title)s") % {"title": project.title}, "description": project.description}
-        else:
+        if not hero_media:
             candidates = framework_media or method_media
             if candidates:
                 item = candidates.pop(0)
@@ -373,6 +382,7 @@ def project_detail(request, slug: str):
         "needs_katex": needs_katex(html, method_html, experiments_html, conclusion_html),
         "toc_items": toc_items,
         "is_html_project": is_html_project,
+        "is_structured_project": is_structured_project,
         "hero_media": hero_media,
         "method_html": method_html,
         "experiments_html": experiments_html,

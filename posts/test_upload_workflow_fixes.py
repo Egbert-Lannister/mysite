@@ -27,6 +27,7 @@ from .admin_uploads import (
     PROJECT_SESSION_KEY,
     cleanup_upload_staging,
 )
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, ProjectMedia, Series
 
 
@@ -135,14 +136,6 @@ class WorkflowFixTestCase(TestCase):
         response = self.client.post(reverse("admin_project_upload"), {
             "import_mode": "markdown",
             "upload_file": SimpleUploadedFile("project.zip", archive, content_type="application/zip"),
-        })
-        self.remember_staging(PROJECT_SESSION_KEY)
-        return response
-
-    def upload_project_md(self, md):
-        response = self.client.post(reverse("admin_project_upload"), {
-            "import_mode": "markdown",
-            "upload_file": SimpleUploadedFile("project.md", md.encode("utf-8"), content_type="text/markdown"),
         })
         self.remember_staging(PROJECT_SESSION_KEY)
         return response
@@ -266,16 +259,15 @@ class AssetPreviewMappingTests(WorkflowFixTestCase):
             "---\n"
             "# Overview\n\n![overview](overview.png)\n"
         )
-        response = self.upload_project_zip(md, [
+        url = create_legacy_project_draft(self, md, [
             ("overview.png", png_bytes("red")),
             ("method.png", png_bytes("green")),
             ("conclusion.png", png_bytes("blue")),
             ("videos/rt1.mp4", b"fake-video-bytes"),
         ])
-        self.assertEqual(response.status_code, 302)
         data = self.client.session[PROJECT_SESSION_KEY]
         token = data["editor_token"]
-        page = self.client.get(response.url)
+        page = self.client.get(url)
         self.assertEqual(page.status_code, 200)
         for relative in (
             "content/overview.png", "content/method.png",
@@ -388,7 +380,7 @@ class EnterSubmitTests(WorkflowFixTestCase):
         return form_html, buttons
 
     def test_first_submit_button_is_hidden_draft_save_with_and_without_media_or_cover(self):
-        self.client.get(reverse("admin_project_upload_blank"))
+        create_legacy_project_draft(self)
         data = self.client.session[PROJECT_SESSION_KEY]
         page = self.client.get(reverse("admin_project_upload_preview"))
         form_html, buttons = self._form_and_buttons(page.content.decode("utf-8"))
@@ -509,7 +501,7 @@ class AddOnlyRedirectTests(WorkflowFixTestCase):
 
 class ProjectMediaLimitTests(WorkflowFixTestCase):
     @override_settings(UPLOAD_MAX_PROJECT_MEDIA=1)
-    def test_legacy_project_import_rejects_more_media_than_limit_and_cleans_staging(self):
+    def test_markdown_project_import_rejects_more_media_than_limit_and_cleans_staging(self):
         md = "---\ntitle: Too Many\ncategory: projects\n---\n# Overview\n\nBody"
         created_dirs = []
         real_mkdtemp = tempfile.mkdtemp
@@ -539,12 +531,13 @@ class ProjectMediaLimitTests(WorkflowFixTestCase):
         self.assertTrue(all(not path.exists() for path in created_dirs), created_dirs)
 
     @override_settings(UPLOAD_MAX_PROJECT_MEDIA=1)
-    def test_legacy_project_import_at_limit_is_accepted(self):
+    def test_markdown_project_import_at_limit_is_accepted(self):
         md = "---\ntitle: One Media\ncategory: projects\n---\n# Overview\n\nBody"
         response = self.upload_project_zip(md, [("one.png", png_bytes())])
         self.assertEqual(response.status_code, 302)
         data = self.client.session[PROJECT_SESSION_KEY]
-        self.assertEqual(len(data["project_media"]), 1)
+        self.assertEqual(len(data["assets"]), 1)
+        self.assertEqual(data["project_media"], [])
 
     @override_settings(UPLOAD_MAX_PROJECT_MEDIA=1)
     def test_html_project_import_uses_the_same_media_limit(self):
@@ -561,7 +554,7 @@ class ProjectMediaLimitTests(WorkflowFixTestCase):
 
     @override_settings(UPLOAD_MAX_PROJECT_MEDIA=1)
     def test_manual_add_media_uses_configured_limit(self):
-        self.client.get(reverse("admin_project_upload_blank"))
+        create_legacy_project_draft(self)
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Limit", slug="limit", content="Body", action="add_media",
@@ -802,12 +795,11 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
         return "\n".join(lines) + "\n"
 
     def test_front_matter_series_is_shown_and_created_on_save(self):
-        response = self.upload_project_md(self._md("Legacy Series Project", series="Legacy Series", order=2))
-        self.assertEqual(response.status_code, 302)
+        url = create_legacy_project_draft(self, self._md("Legacy Series Project", series="Legacy Series", order=2))
         data = self.client.session[PROJECT_SESSION_KEY]
         self.assertEqual(data["meta_series"], "Legacy Series")
         self.assertEqual(data["meta_series_order"], "2")
-        page = self.client.get(response.url)
+        page = self.client.get(url)
         self.assertContains(page, "Legacy Series")
         self.assertContains(page, 'name="meta_series"')
         self.assertContains(page, "保存时将自动创建系列")
@@ -824,8 +816,7 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
         self.assertEqual(post.series_order, 2)
 
     def test_front_matter_series_is_not_lost_when_old_payload_omits_meta_fields(self):
-        response = self.upload_project_md(self._md("Omitted Fields", series="Carried Series", order=3))
-        self.assertEqual(response.status_code, 302)
+        create_legacy_project_draft(self, self._md("Omitted Fields", series="Carried Series", order=3))
         data = self.client.session[PROJECT_SESSION_KEY]
         # project_payload intentionally omits meta_series/meta_series_order, like old clients.
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
@@ -839,9 +830,9 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
 
     def test_existing_series_is_reused_and_order_can_be_cleared(self):
         series = Series.objects.create(title="Existing Series", slug="existing-series")
-        response = self.upload_project_md(self._md("Existing Series Project", series="Existing Series", order=1))
+        url = create_legacy_project_draft(self, self._md("Existing Series Project", series="Existing Series", order=1))
         data = self.client.session[PROJECT_SESSION_KEY]
-        page = self.client.get(response.url)
+        page = self.client.get(url)
         self.assertContains(page, "将关联已有系列")
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Existing Series Project", slug="existing-series-project",
@@ -854,7 +845,7 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
         self.assertEqual(Series.objects.filter(title="Existing Series").count(), 1)
 
         # Clearing the inputs must not silently re-use the front matter values.
-        upload = self.upload_project_md(self._md("Cleared Series", series="Existing Series", order=5))
+        create_legacy_project_draft(self, self._md("Cleared Series", series="Existing Series", order=5))
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Cleared Series", slug="cleared-series",
@@ -871,7 +862,7 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
             title="Existing", slug="existing-in-series", content="Body",
             category="projects", date=timezone.now(), series=series, series_order=2,
         )
-        response = self.upload_project_md(self._md("Duplicate Order", series="Taken Series", order=2))
+        create_legacy_project_draft(self, self._md("Duplicate Order", series="Taken Series", order=2))
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Duplicate Order", slug="duplicate-order",
@@ -884,7 +875,7 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
         self.assertEqual(self.client.session[PROJECT_SESSION_KEY]["meta_series_order"], "2")
 
     def test_invalid_series_order_and_orphan_order_are_rejected(self):
-        response = self.upload_project_md(self._md("Bad Order", series="Bad Order Series", order="abc"))
+        create_legacy_project_draft(self, self._md("Bad Order", series="Bad Order Series", order="abc"))
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Bad Order", slug="bad-order",
@@ -895,7 +886,7 @@ class LegacyProjectSeriesTests(WorkflowFixTestCase):
         self.assertFalse(Post.objects.filter(slug="bad-order").exists())
         self.assertFalse(Series.objects.filter(title="Bad Order Series").exists())
 
-        response = self.upload_project_md(self._md("Orphan Order", order=2))
+        create_legacy_project_draft(self, self._md("Orphan Order", order=2))
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Orphan Order", slug="orphan-order", meta_series="", meta_series_order="2",
@@ -935,12 +926,11 @@ class ProjectMarkdownSaveTests(WorkflowFixTestCase):
             "# Overview\n\n"
             "[overview video](videos/rt1.mp4)\n"
         )
-        response = self.upload_project_zip(md, [
+        create_legacy_project_draft(self, md, [
             ("method.png", png_bytes("green")),
             ("shared.png", png_bytes("blue")),
             ("videos/rt1.mp4", b"fake-video-bytes"),
         ])
-        self.assertEqual(response.status_code, 302)
         data = self.client.session[PROJECT_SESSION_KEY]
         media_overrides = {}
         for item in data["project_media"]:
@@ -988,8 +978,7 @@ class ProjectMarkdownSaveTests(WorkflowFixTestCase):
             "---\n"
             "# Overview\n\nText only.\n"
         )
-        response = self.upload_project_zip(md, [("method.png", png_bytes("green"))])
-        self.assertEqual(response.status_code, 302)
+        create_legacy_project_draft(self, md, [("method.png", png_bytes("green"))])
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Method Image Only", slug="method-image-only",
@@ -1010,11 +999,10 @@ class ProjectMarkdownSaveTests(WorkflowFixTestCase):
             "---\n"
             "# Overview\n\nNo images here.\n"
         )
-        response = self.upload_project_zip(md, [
+        create_legacy_project_draft(self, md, [
             ("used.png", png_bytes("green")),
             ("unused.png", png_bytes("red")),
         ])
-        self.assertEqual(response.status_code, 302)
         data = self.client.session[PROJECT_SESSION_KEY]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(
             data, title="Referenced Only", slug="referenced-only",
@@ -1026,8 +1014,7 @@ class ProjectMarkdownSaveTests(WorkflowFixTestCase):
 
     def test_video_link_rewrite_skips_code_spans(self):
         md = "---\ntitle: Code Video\ncategory: projects\n---\n# Overview\n\nProject body."
-        response = self.upload_project_zip(md, [("videos/rt1.mp4", b"fake-video-bytes")])
-        self.assertEqual(response.status_code, 302)
+        create_legacy_project_draft(self, md, [("videos/rt1.mp4", b"fake-video-bytes")])
         data = self.client.session[PROJECT_SESSION_KEY]
         video = data["project_media"][0]
         response = self.client.post(reverse("admin_project_upload_preview"), project_payload(

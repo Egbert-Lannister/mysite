@@ -23,6 +23,7 @@ from PIL import Image
 
 from .admin_uploads import ARTICLE_SESSION_KEY, PROJECT_SESSION_KEY
 from .forms import ProjectModelForm
+from .legacy_project_fixtures import create_legacy_project_draft
 from .models import Post, Project, ProjectMedia, Series
 from .services import (
     ContentProcessError,
@@ -402,7 +403,7 @@ class ProjectWorkflowTests(TemporaryMediaTestCase):
         self.assertTrue(project_list.context["cl"].queryset.filter(pk=project.pk).exists())
 
     def test_staged_media_is_owned_by_project_and_isolated_from_other_projects(self):
-        self.client.get(reverse("admin_project_upload_blank"))
+        create_legacy_project_draft(self)
         response = self.client.post(reverse("admin_project_upload_preview"), self.payload(
             action="add_media", new_media_files=self.image(), new_media_section="method", new_media_group="Vision",
         ))
@@ -432,7 +433,7 @@ class ProjectWorkflowTests(TemporaryMediaTestCase):
         self.assertNotContains(other_page, "robo-imagine/")
 
     def test_media_database_failure_rolls_back_post_and_deletes_new_file(self):
-        self.client.get(reverse("admin_project_upload_blank"))
+        create_legacy_project_draft(self)
         self.client.post(reverse("admin_project_upload_preview"), self.payload(
             action="add_media", new_media_files=self.image(), new_media_section="results",
         ))

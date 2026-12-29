@@ -28,7 +28,7 @@ from django.utils.text import slugify
 from PIL import Image
 from taggit.utils import parse_tags
 
-from .forms import ArticleEditorForm, HtmlProjectEditorForm, ProjectEditorForm
+from .forms import ArticleEditorForm, HtmlProjectEditorForm, MarkdownProjectEditorForm, ProjectEditorForm
 from .html_import import parse_html_project_upload, rewrite_html_asset_urls, sanitize_project_html
 from .models import (
     Post,
@@ -805,12 +805,12 @@ def _parse_markdown_link_destination(text, start):
     return dest_start, dest_end, text[dest_start:dest_end]
 
 
-def _rewrite_links_segment(segment, resolver, url_by_abs, missing):
+def _rewrite_links_segment(segment, resolver, get_url, missing):
     replacements = []
 
     def collect(start, end, raw):
         entry = resolver.resolve(raw)
-        url = url_by_abs.get(str(entry.path)) if entry is not None else None
+        url = get_url(str(entry.path)) if entry is not None else None
         if url is not None:
             replacements.append((start, end, url))
         elif missing is not None and _looks_like_local_video_reference(raw):
@@ -856,13 +856,13 @@ def _rewrite_links_segment(segment, resolver, url_by_abs, missing):
     return "".join(parts)
 
 
-def _rewrite_asset_links(content, resolver, url_by_abs, missing=None):
+def _rewrite_asset_links(content, resolver, get_url, missing=None):
     """Rewrite Markdown link/HTML href destinations found by an asset resolver."""
-    if not content or not url_by_abs:
+    if not content:
         return content
     parts = _MARKDOWN_CODE_RE.split(content)
     return "".join(
-        part if index % 2 else _rewrite_links_segment(part, resolver, url_by_abs, missing)
+        part if index % 2 else _rewrite_links_segment(part, resolver, get_url, missing)
         for index, part in enumerate(parts)
     )
 
@@ -884,7 +884,7 @@ def _preview_markdown_content(content, data, key):
         )
     if videos:
         resolver = _MarkdownImageResolver(staging, videos, md_path)
-        text = _rewrite_asset_links(text, resolver, url_by_abs)
+        text = _rewrite_asset_links(text, resolver, url_by_abs.get)
     return text
 
 
@@ -1123,18 +1123,6 @@ def _media_item(
     }
 
 
-def _package_media(data):
-    items = []
-    for index, asset in enumerate(data.get("assets", []), 1):
-        kind = asset["kind"]
-        meta = _staged_media_metadata(data, asset["path"], kind)
-        items.append(_media_item(
-            asset["path"], asset["filename"], kind,
-            include=kind == "video", order=index, **meta,
-        ))
-    return items
-
-
 def _check_imported_project_media(parsed):
     limit = _project_media_limit()
     count = max(len(parsed.get("assets") or []), len(parsed.get("project_media") or []))
@@ -1213,6 +1201,7 @@ _AUTOSAVE_HTML_FIELDS = (
     "title", "slug", "description", "tags", "date", "project_status",
     "project_tech_stack", "github_url", "demo_url", "paper_url",
 )
+_AUTOSAVE_MARKDOWN_PROJECT_FIELDS = (*_AUTOSAVE_HTML_FIELDS, "content", "series_order")
 _AUTOSAVE_STRUCTURED_FIELDS = (
     "title", "slug", "description", "tags", "date", "content", "project_method",
     "project_experiments", "project_conclusion", "project_status",
@@ -1224,16 +1213,27 @@ _MEDIA_FIELDS = ("title", "description", "group_name", "section", "order", "incl
 _MARKDOWN_FIELDS = ("content", "project_method", "project_experiments", "project_conclusion")
 
 
+def _draft_fields(data, key):
+    if key == ARTICLE_SESSION_KEY:
+        return _AUTOSAVE_ARTICLE_FIELDS
+    if data.get("mode") == "project_html":
+        return _AUTOSAVE_HTML_FIELDS
+    if data.get("project_content_mode") == "markdown":
+        return _AUTOSAVE_MARKDOWN_PROJECT_FIELDS
+    return _AUTOSAVE_STRUCTURED_FIELDS
+
+
 def _autosave_targets(data, key, *, include_media=True):
     """Map editable form names to their locations in the current draft only."""
-    if key == ARTICLE_SESSION_KEY:
-        fields = (*_AUTOSAVE_ARTICLE_FIELDS, "series")
-    elif data.get("mode") == "project_html":
-        fields = (*_AUTOSAVE_HTML_FIELDS, "project_featured")
-    else:
-        fields = (*_AUTOSAVE_STRUCTURED_FIELDS, "project_featured", "meta_series", "meta_series_order")
+    fields = _draft_fields(data, key)
     targets = {field: (data, field) for field in fields}
-    if include_media and key == PROJECT_SESSION_KEY and data.get("mode") != "project_html":
+    if key == PROJECT_SESSION_KEY:
+        targets["project_featured"] = (data, "project_featured")
+    if fields in (_AUTOSAVE_ARTICLE_FIELDS, _AUTOSAVE_MARKDOWN_PROJECT_FIELDS):
+        targets["series"] = (data, "series")
+    if fields == _AUTOSAVE_STRUCTURED_FIELDS:
+        targets.update({name: (data, name) for name in ("meta_series", "meta_series_order")})
+    if include_media and fields == _AUTOSAVE_STRUCTURED_FIELDS:
         for item in data.get("project_media", []):
             for field in _MEDIA_FIELDS:
                 targets[f"media_{item['id']}_{field}"] = (item, field)
@@ -1286,11 +1286,7 @@ def _autosave_patch(request, key, row, data, media_names):
 def _legacy_autosave(request, key, data):
     # Older pages send successful controls only. Missing checkboxes mean
     # "off" for a full form, but "leave untouched" for a partial request.
-    article = key == ARTICLE_SESSION_KEY
-    html = data.get("mode") == "project_html"
-    fields = _AUTOSAVE_ARTICLE_FIELDS if article else (
-        _AUTOSAVE_HTML_FIELDS if html else _AUTOSAVE_STRUCTURED_FIELDS
-    )
+    fields = _draft_fields(data, key)
     full = request.POST.get("_autosave_full") == "1" or all(name in request.POST for name in fields)
     for name, (container, field) in _autosave_targets(data, key).items():
         if field in ("project_featured", "include"):
@@ -1303,7 +1299,7 @@ def _legacy_autosave(request, key, data):
             if field in _MARKDOWN_FIELDS:
                 value = _normalize_draft_asset_urls(value, key, data["editor_token"])
             container[field] = value
-    if not article and not html:
+    if fields == _AUTOSAVE_STRUCTURED_FIELDS:
         for item in data.get("project_media", []):
             item["errors"] = []
 
@@ -1524,6 +1520,16 @@ def _render_project_editor(request, data, form, *, status=200):
     return render(request, "admin/project_upload_preview.html", context, status=status)
 
 
+def _init_markdown_series(parsed):
+    """Both Markdown editors select a series by id, while YAML supplies a title."""
+    parsed.update({"series": None, "series_order": ""})
+    name = str(parsed.get("meta_series") or "").strip()
+    if name:
+        series, _ = _resolve_project_series(name)
+        parsed["series"] = series.pk
+        parsed["series_order"] = str(parsed.get("meta_series_order") or "").strip()
+
+
 def admin_upload(request):
     _require(request, "posts.add_post")
     error = None
@@ -1540,14 +1546,8 @@ def admin_upload(request):
         else:
             try:
                 parsed = parse_upload_file(uploaded)
-                parsed.update({"series": None, "series_order": "", "mode": "upload", "editor_token": uuid.uuid4().hex})
-                series_name = str(parsed.get("meta_series") or "").strip()
-                if series_name:
-                    # Article front matter uses a series name instead of a DB id;
-                    # resolve it before rendering the form's ModelChoiceField.
-                    series, _created = _resolve_project_series(series_name)
-                    parsed["series"] = series.pk
-                    parsed["series_order"] = str(parsed.get("meta_series_order") or "").strip()
+                parsed.update({"mode": "upload", "editor_token": uuid.uuid4().hex})
+                _init_markdown_series(parsed)
                 _new_draft(request, ARTICLE_SESSION_KEY, parsed)
                 return _draft_redirect("admin_upload_preview", parsed)
             except (ValueError, OSError, UnicodeError) as exc:
@@ -1619,69 +1619,119 @@ def _edit_draft(request, key, editor):
 
 def admin_upload_preview(request):
     _require(request, "posts.add_post")
-    return _edit_draft(request, ARTICLE_SESSION_KEY, _article_editor)
+    return _edit_draft(request, ARTICLE_SESSION_KEY, _markdown_editor)
 
 
-def _article_editor(request, data):
+def _save_markdown_body(data, overrides, *, project):
+    """Use the article pipeline for both editors, including private draft media."""
+    staging = _staging_dir(data)
+    md_path = data.get("md_rel_path", "")
+    videos = {}
+    if project:
+        overrides.update(category="projects", project_content_mode="markdown",
+                         project_method="", project_experiments="", project_conclusion="")
+        videos = {
+            str(_asset_path(data, asset["path"])): asset
+            for asset in data.get("assets", []) if asset["kind"] == "video"
+        }
+
+    copied_files = []
+    storage_names = []
+    try:
+        with transaction.atomic():
+            post, _, warnings = process_markdown_content(
+                overrides["content"], _content_images(data), staging,
+                md_filename=data.get("md_filename", ""), md_path=md_path,
+                overrides=overrides, private=not overrides["published"], copied_files=copied_files,
+            )
+            if videos:
+                # Like images, copy only assets actually referenced outside code blocks.
+                resolver = _MarkdownImageResolver(staging, [Path(path) for path in videos], md_path)
+                urls = {}
+
+                def video_url(path):
+                    if path not in urls:
+                        asset = videos[path]
+                        item = _media_item(asset["path"], asset["filename"], "video", order=len(urls) + 1)
+                        urls[path] = _persist_media(data, item, post, storage_names).file.url
+                    return urls[path]
+
+                missing = []
+                rewritten = _rewrite_asset_links(post.content, resolver, video_url, missing)
+                if rewritten != post.content:
+                    post.content = rewritten
+                    post.save(update_fields=["content", "content_hash", "updated_at"])
+                if missing:
+                    warnings.append("以下视频引用未找到: " + ", ".join(dict.fromkeys(missing)))
+            return post, warnings
+    except Exception:
+        for name in storage_names:
+            media_storage.delete(name)
+        for path in copied_files:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _markdown_editor(request, data, key=ARTICLE_SESSION_KEY):
     if not data:
         messages.error(request, "没有待预览的文章，请先上传文件或新建空白文章。")
         return redirect("admin_upload")
 
-    fields = ("title", "slug", "description", "category", "tags", "date", "content", "series_order")
+    project = key == PROJECT_SESSION_KEY
+    form_class = MarkdownProjectEditorForm if project else ArticleEditorForm
+    fields = _draft_fields(data, key)
     if request.method == "POST":
-        form = ArticleEditorForm(request.POST)
+        form = form_class(request.POST)
         _sync_fields(data, fields, request)
         token = str(data.get("editor_token") or "")
-        data["content"] = _normalize_draft_asset_urls(data.get("content", ""), ARTICLE_SESSION_KEY, token)
+        data["content"] = _normalize_draft_asset_urls(data.get("content", ""), key, token)
         data["series"] = request.POST.get("series", "")
         action = request.POST.get("action", "draft")
         if action not in {"draft", "publish"}:
             form.add_error(None, "保存操作无效。")
         if form.is_valid() and not form.errors:
             overrides = dict(form.cleaned_data)
-            overrides["content"] = _normalize_draft_asset_urls(
-                overrides.get("content", ""), ARTICLE_SESSION_KEY, token,
-            )
+            overrides["content"] = data["content"]
             overrides["published"] = action == "publish"
-            overrides["series_id"] = ""  # Explicit series object below takes precedence.
             try:
-                staging = _staging_dir(data)
-                post, created, warnings = process_markdown_content(
-                    overrides["content"], _content_images(data), staging,
-                    md_filename=data.get("md_filename", ""),
-                    md_path=data.get("md_rel_path", ""),
-                    overrides=overrides,
-                    private=(action != "publish"),
-                )
+                post, warnings = _save_markdown_body(data, overrides, project=project)
             except ContentProcessError as exc:
                 form.add_error(exc.field if exc.field in form.fields else None, str(exc))
-            except (ValidationError, ValueError, OSError) as exc:
+            except (ValidationError, ValueError, OSError, IntegrityError) as exc:
                 form.add_error(None, f"保存失败，已保留填写内容与素材：{exc}")
             else:
                 for warning in warnings:
                     messages.warning(request, warning)
                 messages.success(request, f"已{'发布' if post.published else '保存草稿'}：{post.title}")
-                _cleanup_session(request, ARTICLE_SESSION_KEY)
+                _cleanup_session(request, key)
+                model = "project" if project else "post"
                 return _saved_redirect(
-                    request, post.pk, "admin:posts_post_change",
-                    ("posts.view_post", "posts.change_post"),
+                    request, post.pk, f"admin:posts_{model}_change",
+                    (f"posts.view_{model}", f"posts.change_{model}"),
                 )
     else:
         initial = dict(data)
         if initial.get("date") is None:
             initial["date"] = timezone.now()
-        form = ArticleEditorForm(initial=initial)
+        form = form_class(initial=initial)
 
     content = form["content"].value() or ""
     preview_html, _ = render_markdown_with_toc(
-        _preview_markdown_content(content[:100_000], data, ARTICLE_SESSION_KEY)
+        _preview_markdown_content(content[:_PREVIEW_MAX_CHARS], data, key)
     )
-    context = _base_context(request, "预览与编辑")
+    blank = data.get("mode") in ("blank", "project_blank")
+    kind = "项目" if project else "文章"
+    context = _base_context(request, f"新建{kind}" if blank else f"{kind}预览与编辑")
+    upload_route = "admin_project_upload" if project else "admin_upload"
     context.update({
         "data": data, "form": form, "preview_html": preview_html,
-        "is_blank_mode": data.get("mode") == "blank",
+        "is_blank_mode": blank, "is_project": project, "kind": kind,
+        "upload_url": reverse(upload_route),
+        "autosave_url": reverse(upload_route + "_autosave"),
+        "inline_upload_url": reverse(upload_route + "_inline_image"),
+        "list_url": reverse("admin:posts_project_changelist" if project else "admin:posts_post_changelist"),
         "atomic_editor_config": _atomic_editor_config(
-            data, ARTICLE_SESSION_KEY, {"content": content},
+            data, key, {"content": content},
         ),
     })
     return render(request, "admin/upload_preview.html", context, status=400 if form.errors else 200)
@@ -1717,7 +1767,14 @@ def admin_project_upload(request):
                     raise ValueError("未知的项目导入方式。")
                 _check_imported_project_media(parsed)
                 if import_mode == "markdown":
-                    parsed.update({"mode": "project_upload", "project_media": _package_media(parsed)})
+                    _init_markdown_series(parsed)
+                    # Keep text from older exports editable in the same body.
+                    for field, heading in (("project_method", "Method"), ("project_experiments", "Experiments"),
+                                           ("project_conclusion", "Conclusion")):
+                        section = parsed.pop(field, "").strip()
+                        if section:
+                            parsed["content"] += f"\n\n## {heading}\n\n{section}"
+                    parsed.update(mode="project_upload", project_content_mode="markdown", project_media=[])
                 parsed.update({"category": "projects", "project_cover": None, "editor_token": uuid.uuid4().hex})
                 _new_draft(request, PROJECT_SESSION_KEY, parsed)
                 return _draft_redirect("admin_project_upload_preview", parsed)
@@ -1736,12 +1793,12 @@ def admin_project_upload_blank(request):
     _require(request, "posts.add_project")
     data = {
         "title": "", "slug": "", "description": "", "category": "projects",
-        "tags": "", "date": "", "content": "", "project_method": "", "project_experiments": "", "project_conclusion": "", "image_count": 0, "assets": [],
+        "tags": "", "date": "", "content": "", "image_count": 0, "assets": [],
         "staging_dir": "", "md_filename": "", "has_frontmatter": False,
         "warnings": [], "mode": "project_blank", "project_status": "active",
         "project_tech_stack": "", "github_url": "", "demo_url": "", "paper_url": "",
         "project_featured": False, "project_media": [], "project_cover": None,
-        "meta_series": "", "meta_series_order": "", "md_rel_path": "",
+        "series": None, "series_order": "", "md_rel_path": "", "project_content_mode": "markdown",
         "editor_token": uuid.uuid4().hex,
     }
     _new_draft(request, PROJECT_SESSION_KEY, data)
@@ -1749,7 +1806,7 @@ def admin_project_upload_blank(request):
 
 
 def _admin_html_project_preview(request, data):
-    fields = ("title", "slug", "description", "tags", "date", "project_status", "project_tech_stack", "github_url", "demo_url", "paper_url")
+    fields = _AUTOSAVE_HTML_FIELDS
     if request.method == "POST":
         form = HtmlProjectEditorForm(request.POST)
         _sync_fields(data, fields, request)
@@ -1816,6 +1873,13 @@ def _project_editor(request, data):
         return redirect("admin_project_upload")
     if data.get("mode") == "project_html":
         return _admin_html_project_preview(request, data)
+    if data.get("project_content_mode") == "markdown":
+        return _markdown_editor(request, data, PROJECT_SESSION_KEY)
+    # Previously staged structured drafts still own separate sections and media.
+    return _legacy_project_editor(request, data)
+
+
+def _legacy_project_editor(request, data):
     data.setdefault("project_media", [])
     data.setdefault("project_cover", None)
     fields = (
@@ -1984,7 +2048,7 @@ def _project_editor(request, data):
                             ):
                                 original = getattr(post, field_name) or ""
                                 updated = _rewrite_asset_links(
-                                    original, video_resolver, video_url_by_path, video_missing,
+                                    original, video_resolver, video_url_by_path.get, video_missing,
                                 )
                                 if updated != original:
                                     setattr(post, field_name, updated)
@@ -2098,7 +2162,7 @@ def admin_upload_inline_image(request):
 
 
 def admin_project_upload_inline_image(request):
-    """Upload an image dragged/pasted into a structured project draft editor."""
+    """Upload an image dragged/pasted into a Markdown project draft."""
     _require(request, "posts.add_project")
     return _draft_inline_image_upload(request, PROJECT_SESSION_KEY)
 

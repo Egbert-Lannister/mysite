@@ -148,13 +148,13 @@ def dashboard_callback(request, context):
         quick_actions.extend([
             {
                 "label": "新建项目",
-                "description": "创建项目与实验内容",
+                "description": "从空白 Markdown 编辑器开始",
                 "url": reverse("admin_project_upload_blank"),
                 "icon": "edit_note",
             },
             {
                 "label": "导入项目",
-                "description": "导入正文与项目媒体",
+                "description": "上传 Markdown 或 HTML 项目包",
                 "url": reverse("admin_project_upload"),
                 "icon": "upload_file",
             },

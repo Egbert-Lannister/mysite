@@ -1,11 +1,11 @@
 ﻿{% extends "admin/base_site.html" %}
 {% load static %}
-{% block title %}上传文章{% endblock %}
+{% block title %}{{ title }}{% endblock %}
 {% block content_title %}{% endblock %}
 {% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2"><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>{% endblock %}
 {% block content %}
 <div class="workflow-shell !max-w-3xl">
-	<header class="workflow-header"><div><h1 class="workflow-title">上传文章</h1><p class="workflow-subtitle">导入 Markdown / Notion ZIP，或从空白文章开始。项目请使用独立的项目流程。</p></div><a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">返回文章管理</a></header>
+	<header class="workflow-header"><div><h1 class="workflow-title">{{ title }}</h1><p class="workflow-subtitle">{% block subtitle %}导入 Markdown / Notion ZIP，或从空白文章开始。项目请使用独立的项目流程。{% endblock %}</p></div>{% block back_link %}<a href="{% url 'admin:posts_post_changelist' %}" class="workflow-button">返回文章管理</a>{% endblock %}</header>
 	{% include "admin/_includes/steps.html" with current_step=1 %}
 	{% if session_drafts %}
 	<section class="workflow-panel mt-4 p-4" aria-label="我的上传草稿">
@@ -28,18 +28,22 @@
 	{% if error %}<div class="workflow-alert" role="alert">{{ error }}</div>{% endif %}
 	<form method="post" enctype="multipart/form-data" data-workflow-form>
 		{% csrf_token %}
-		<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">选择文章文件</h2><p class="workflow-panel-description">上传后先进入预览，不会直接发布或覆盖同 slug 内容。</p></header><div class="workflow-panel-body">
-			<label for="file-input" class="workflow-label">Markdown / ZIP <span class="workflow-required">*</span></label>
+		<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">{% block file_title %}选择文章文件{% endblock %}</h2><p class="workflow-panel-description">上传后先进入预览，不会直接发布或覆盖同 slug 内容。</p></header><div class="workflow-panel-body">
+			<label for="file-input" class="workflow-label">{% block file_label %}Markdown / ZIP{% endblock %} <span class="workflow-required">*</span></label>
 			<div class="workflow-dropzone" id="drop-zone">
-				<input id="file-input" name="upload_file" type="file" accept=".md,.zip" required class="admin-input !border-0 !px-0 !bg-transparent">
-				<p id="file-name" class="mt-2 text-xs text-base-600 dark:text-base-300">点击选择文件或拖拽到此处</p>
+				<input id="file-input" name="upload_file" type="file" accept=".zip,.md" required aria-describedby="file-name" class="admin-input !border-0 !px-0 !bg-transparent">
+				<p id="file-name" aria-live="polite" class="mt-2 text-xs text-base-600 dark:text-base-300">点击选择文件或拖拽到此处</p>
 			</div>
 			<p class="workflow-help">Markdown 最大 10MB；ZIP 最大 50MB，嵌套解压总计 150MB / 200 个条目。</p>
 		</div></section>
 		<div class="flex justify-end"><button type="submit" class="workflow-button workflow-button-primary" data-pending-label="正在解析…">下一步：预览与编辑 →</button></div>
 	</form>
 	<div class="my-5 flex items-center gap-3"><span class="flex-1 h-px bg-base-200 dark:bg-base-700"></span><span class="text-xs text-base-500">或者</span><span class="flex-1 h-px bg-base-200 dark:bg-base-700"></span></div>
+	{% block blank_editor %}
 	<a href="{% url 'admin_upload_blank' %}" class="workflow-panel block p-5 hover:border-primary-500"><h2 class="workflow-panel-title">从空白文章开始</h2><p class="workflow-panel-description">手动填写元数据和正文；默认先保存草稿，也可以直接发布。</p></a>
+	{% endblock %}
+	{% block format_help %}
 	<details class="mt-5 text-xs text-base-500 dark:text-base-400"><summary class="cursor-pointer min-h-9 flex items-center">文件格式与安全说明</summary><div class="pl-1 pb-3 leading-6"><p>ZIP 中需包含一个 .md，可带 PNG/JPEG/GIF/WebP 图片。支持 Notion 嵌套 ZIP（最多 3 层 / 8 个内包）。</p><p>不支持脚本、可执行 HTML 或任意网页包；Markdown 原始 HTML 在预览和前台均经允许列表清理。</p></div></details>
+	{% endblock %}
 </div>
 {% endblock %}

@@ -169,7 +169,11 @@ Each HTML project request checks publication in the database. The local cache ho
 
 ## Upload Workflow and Staging Cleanup
 
-Use the project upload page or **Add project** in the project list. Drop in a ZIP or a single Markdown file, then preview it before saving a draft or publishing. The project importer detects HTML and Markdown automatically. Article uploads still use the separate Markdown/ZIP workflow.
+Use the project upload page or **Add project** in the project list. Start from a blank page or drop in a single `.md` file, a Markdown ZIP, or an HTML ZIP. The importer detects the format automatically.
+
+Blank and Markdown projects use the article editor for the entire body, including pasted images, live preview, and draft autosave. Projects also have optional GitHub, demo, and paper links. Editing a link requires no image or media type. Existing structured projects and drafts keep their section editors.
+
+The homepage lists the six most recent published articles and projects by publication date, excluding the separate lead article. Projects appear even when they are not featured. Drafts stay private.
 
 For an [HTML project](static/examples/project-html-README.md), package one UTF-8 `index.html` and its local media at the archive root or inside a single top-level folder. Keep Markdown documents, scripts and stylesheets outside the ZIP. The upload preview, editor preview and public page share responsive styles for the template's layout classes. HTML imports keep only allow-listed markup. The public page renders figures and captions in place, with `data-title`, `data-description`, `data-group` and `data-section` stored as admin-only `ProjectMedia` metadata.
 
@@ -190,7 +194,7 @@ No cron job or scheduler is installed for this command. The limits are configura
 
 ### Admin Markdown Editor (Atomic Editor)
 
-The article preview/editor, structured project editor, and the standard admin change forms for existing articles/projects now embed [Atomic Editor](https://github.com/kenforthewin/atomic-editor) (`0.6.2`, MIT). It is built on CodeMirror 6 and provides Obsidian-style inline live preview while keeping raw Markdown as the single source of truth. The existing server-side Markdown + bleach preview remains beside/below the editor as the final rendering reference, and draft autosave continues to work because the editor synchronizes the hidden textarea and dispatches `input` events.
+Articles and Markdown projects share [Atomic Editor](https://github.com/kenforthewin/atomic-editor) (`0.6.2`, MIT). Legacy structured projects also support it. It is built on CodeMirror 6 and provides Obsidian-style inline live preview while keeping raw Markdown as the single source of truth. The server-side Markdown + bleach preview remains beside or below the editor as the final rendering reference. The editor synchronizes the hidden textarea and dispatches `input` events to trigger upload draft autosave.
 
 Images can be added by dragging PNG/JPG/JPEG/GIF/WebP files into the editor, pasting an image from the clipboard, or clicking “插入图片” in the editor toolbar:
 
@@ -214,7 +218,7 @@ Building requires Node.js 20+ and pnpm. If JavaScript fails to load, the origina
 
 ### Draft Media Privacy
 
-Saving a draft (article, structured project, or HTML project) keeps its inline images/videos, `ProjectMedia` files, and project cover out of `MEDIA_ROOT`. Draft files are stored under `private_media/` (by default the sibling of `MEDIA_ROOT`; set `PRIVATE_MEDIA_ROOT` to override it) with storage names prefixed by `drafts/`. Stored URLs point at the staff-only `/admin/draft-media/...` view, which requires an active staff account plus `view`/`change` permission for the matching content type. Anonymous users and ordinary accounts cannot read these files, and the same files do not exist under `/media/...`.
+Saving an article or project draft keeps its inline images/videos, `ProjectMedia` files, and project cover out of `MEDIA_ROOT`. Draft files are stored under `private_media/` (a sibling of `MEDIA_ROOT` by default, configurable with `PRIVATE_MEDIA_ROOT`) with storage names prefixed by `drafts/`. Stored URLs point at the staff-only `/admin/draft-media/...` view, which requires an active staff account plus `view`/`change` permission for the matching content type. Anonymous users and ordinary accounts cannot read these files, and the same files do not exist under `/media/...`.
 
 Publishing moves the post's draft media into the public `MEDIA_ROOT` paths and rewrites Markdown/HTML URLs, project covers, and `ProjectMedia` database names back to `/media/...`. This happens when an upload workflow publishes, when the standard admin changes a draft to published, and through the `make_published` admin action. Drafts created in the standard admin (including newly uploaded inline media and covers) and media uploaded to an existing draft also stay private. Withdrawing a post through the admin change form or `make_unpublished` moves its own media back to private storage; an inline public file that is still referenced by another published post is left public so that post does not break.
 

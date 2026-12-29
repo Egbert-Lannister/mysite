@@ -192,7 +192,11 @@ python manage.py loadmd content --namespace personal-archive
 
 ### 后台上传、预览与暂存清理
 
-在后台选择「上传项目」或项目列表中的「添加项目」，直接选择或拖入 ZIP，再点「上传并预览」。系统自动识别 HTML 和 Markdown，也支持单个 `.md` 文件。预览后可以保存草稿或发布。文章仍使用独立的 Markdown/ZIP 上传入口。
+在后台选择「上传项目」或项目列表中的「添加项目」。可以从空白项目开始，也可以拖入单个 `.md` 文件、Markdown ZIP 或 HTML ZIP，点击「下一步：预览与编辑」。系统自动识别格式。
+
+空白项目和 Markdown 项目使用与文章相同的编辑器，整篇正文可以在线编辑、粘贴图片、实时预览和自动保存。项目另有 GitHub、演示和论文链接等可选信息。只改链接时无需上传图片或选择媒体类型。旧版分段项目和草稿保留原有编辑方式。
+
+首页「最新发布」按发布日期显示最近 6 篇已发布的文章和项目，单独展示的头条文章除外。项目无需设为精选。草稿不会出现在首页。
 
 HTML 项目请将唯一的 UTF-8 `index.html` 和它引用的本地素材（如 `assets/demo.gif`）一起压缩，放在根目录或同一个顶层文件夹内。请勿混入 Markdown 正文、脚本或样式表。ZIP 最大 50 MB，正文和图片每个最大 10 MB，视频每个最大 50 MB，最多 50 个媒体文件。
 
@@ -215,7 +219,7 @@ python manage.py cleanup_upload_staging --ttl-hours 72
 
 ### 后台 Markdown 编辑器（Atomic Editor）
 
-后台文章编辑页、结构化项目编辑页和标准后台的文章/项目修改页已接入 [Atomic Editor](https://github.com/kenforthewin/atomic-editor)（`0.6.2`，MIT）。它基于 CodeMirror 6，提供 Obsidian 风格的行内即时渲染；原始 Markdown 始终是唯一数据源。原有的服务端 Markdown + bleach 预览仍保留在编辑器旁/下方，作为发布效果的最终参照；自动保存通过同步隐藏 textarea 并派发 `input` 事件继续生效。
+后台文章和 Markdown 项目共用 [Atomic Editor](https://github.com/kenforthewin/atomic-editor)（`0.6.2`，MIT）。旧版分段项目也支持此编辑器。它基于 CodeMirror 6，提供 Obsidian 风格的行内即时渲染，原始 Markdown 始终是唯一数据源。编辑器旁或下方的服务端 Markdown + bleach 预览用于核对发布效果。编辑器同步隐藏的 textarea 并派发 `input` 事件以触发上传草稿自动保存。
 
 图片上传方式：
 
@@ -240,7 +244,7 @@ pnpm run build:editor
 
 ### 草稿媒体保密
 
-保存草稿（文章、结构化项目、HTML 项目）时，正文内联图片/视频、`ProjectMedia` 文件与项目封面都不会写入公开的 `MEDIA_ROOT`，而是存入 `private_media/`（默认与 `MEDIA_ROOT` 同级，可用 `PRIVATE_MEDIA_ROOT` 覆盖），存储名带 `drafts/` 前缀。草稿内容中的媒体 URL 指向仅 staff 可用的 `/admin/draft-media/...` 受保护视图：需要有效 staff 账号，并具备对应内容类型的 `view`/`change` 权限；匿名用户与普通账号无法读取，且这些文件不存在于 `/media/...`。
+保存文章或项目草稿时，正文内联图片/视频、`ProjectMedia` 文件与项目封面都存入 `private_media/`（默认与 `MEDIA_ROOT` 同级，可用 `PRIVATE_MEDIA_ROOT` 覆盖），存储名带 `drafts/` 前缀。草稿内容中的媒体 URL 指向受保护的 `/admin/draft-media/...` 视图。访问者需要有效 staff 账号，并具备对应内容类型的 `view`/`change` 权限。匿名用户与普通账号无法读取，这些文件也不会写入公开的 `MEDIA_ROOT`。
 
 发布时会把该草稿的媒体迁移回公开 `MEDIA_ROOT` 路径，并把 Markdown/HTML 中的 URL、项目封面和 `ProjectMedia` 数据库文件名改回 `/media/...`。覆盖以下入口：上传流程的发布按钮、标准后台将草稿改为已发布、`make_published` 批量动作。标准后台新建草稿时上传的媒体/封面，以及给已有草稿新增的媒体也保持私有。已发布内容通过后台编辑页或 `make_unpublished` 撤回为草稿时，其自有媒体会移回私有存储；若某个内联公开文件仍被其他已发布文章引用，则保留公开以避免破坏其他文章。
 

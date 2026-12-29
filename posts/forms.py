@@ -88,11 +88,7 @@ class BaseContentEditorForm(StyledFormMixin, forms.Form):
         return value
 
 
-class ArticleEditorForm(BaseContentEditorForm):
-    category = forms.ChoiceField(
-        label="分类", choices=[choice for choice in Post.CATEGORY_CHOICES if choice[0] != "projects"],
-        help_text="项目请使用独立的新建项目流程。",
-    )
+class MarkdownEditorForm(BaseContentEditorForm):
     series = forms.ModelChoiceField(
         label="所属系列", queryset=Series.objects.none(), required=False,
     )
@@ -116,8 +112,37 @@ class ArticleEditorForm(BaseContentEditorForm):
         return cleaned
 
 
-class ProjectEditorForm(BaseContentEditorForm):
+class ArticleEditorForm(MarkdownEditorForm):
+    category = forms.ChoiceField(
+        label="分类", choices=[choice for choice in Post.CATEGORY_CHOICES if choice[0] != "projects"],
+        help_text="项目请使用独立的新建项目流程。",
+    )
+
+
+class ProjectMetadataFields(forms.Form):
     project_status = forms.ChoiceField(label="项目状态", choices=Post.PROJECT_STATUS_CHOICES)
+    project_tech_stack = forms.CharField(
+        label="技术栈", max_length=500, required=False,
+        help_text="英文逗号分隔，例如 Python, PyTorch, Django。",
+    )
+    github_url = HttpURLFormField(label="GitHub 地址", required=False, help_text="完整 HTTP/HTTPS 地址；无链接时留空。")
+    paper_url = HttpURLFormField(label="Paper 地址", required=False, help_text="具体论文页面；不要使用占位地址。")
+    demo_url = HttpURLFormField(label="Demo 地址", required=False, help_text="独立部署的演示页面；本地 HTML 请使用安全 ZIP 导入。")
+    project_featured = forms.BooleanField(label="设为项目精选", required=False, help_text="精选项目会在 Projects 列表与首页项目区优先展示。")
+
+    def clean_paper_url(self):
+        value = self.cleaned_data.get("paper_url", "")
+        if value and (value.rstrip("/") in {"https://arxiv.org", "http://arxiv.org"} or "your-paper-id" in value):
+            raise forms.ValidationError("请填写具体论文地址，或留空。")
+        return value
+
+
+class MarkdownProjectEditorForm(MarkdownEditorForm, ProjectMetadataFields):
+    """A single article-style Markdown body with project metadata."""
+
+
+class ProjectEditorForm(BaseContentEditorForm, ProjectMetadataFields):
+    """Resume structured drafts created before the single-body editor."""
     content = forms.CharField(
         label="06 · Overview", required=True,
         help_text="说明问题、目标和项目范围。摘要和标签建议只使用这一节的内容。",
@@ -138,14 +163,6 @@ class ProjectEditorForm(BaseContentEditorForm):
         help_text="总结结论、局限和后续工作，只引用已验证的指标。",
         widget=forms.Textarea(attrs={"rows": 10}),
     )
-    project_tech_stack = forms.CharField(
-        label="技术栈", max_length=500, required=False,
-        help_text="英文逗号分隔，例如 Python, PyTorch, Django。",
-    )
-    github_url = HttpURLFormField(label="GitHub 地址", required=False, help_text="完整 HTTP/HTTPS 地址；无链接时留空。")
-    paper_url = HttpURLFormField(label="Paper 地址", required=False, help_text="具体论文页面；不要使用占位地址。")
-    demo_url = HttpURLFormField(label="Demo 地址", required=False, help_text="独立部署的演示页面；本地 HTML 请使用安全 ZIP 导入。")
-    project_featured = forms.BooleanField(label="设为项目精选", required=False, help_text="精选项目会在 Projects 列表与首页项目区优先展示。")
     project_cover = forms.ImageField(
         label="项目封面", required=False,
         help_text="PNG/JPEG/GIF/WebP，最大 10MB；发布失败时有效文件会保留在暂存区。",
@@ -158,12 +175,6 @@ class ProjectEditorForm(BaseContentEditorForm):
         label="新素材默认分组", choices=ProjectMedia.SECTION_CHOICES, initial="results", required=False,
     )
     new_media_group = forms.CharField(label="新素材数据集 / 实验组", max_length=120, required=False)
-
-    def clean_paper_url(self):
-        value = self.cleaned_data.get("paper_url", "")
-        if value and (value.rstrip("/") in {"https://arxiv.org", "http://arxiv.org"} or "your-paper-id" in value):
-            raise forms.ValidationError("请填写具体论文地址，或留空。")
-        return value
 
     def clean_project_cover(self):
         cover = self.cleaned_data.get("project_cover")
@@ -197,23 +208,27 @@ class ProjectEditorForm(BaseContentEditorForm):
         return files
 
 
-class HtmlProjectEditorForm(ProjectEditorForm):
+class HtmlProjectEditorForm(BaseContentEditorForm, ProjectMetadataFields):
     """Metadata-only form; sanitized HTML and its media stay in the staged draft."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        for name in ("content", "project_method", "project_experiments", "project_conclusion", "project_cover", "new_media_files", "new_media_section", "new_media_group"):
-            self.fields.pop(name, None)
+        self.fields.pop("content")
 
 
 class ProjectModelForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "content" in self.fields and self.instance.project_content_mode == "html":
+            self.fields["content"].help_text = "保留正文中的媒体地址，以继续显示已导入的图片和视频。"
+
     class Meta:
         model = Project
         fields = (
             "title", "slug", "description", "project_status", "project_tech_stack", "tags",
             "github_url", "paper_url", "demo_url", "project_cover", "content",
             "project_method", "project_experiments", "project_conclusion", "date",
-            "published", "project_featured",
+            "published", "project_featured", "series", "series_order",
         )
         widgets = {
             "description": forms.Textarea(attrs={"rows": 4}),
