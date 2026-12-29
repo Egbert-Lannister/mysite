@@ -169,7 +169,9 @@ Each HTML project request checks publication in the database. The local cache ho
 
 ## Upload Workflow and Staging Cleanup
 
-Admin uploads support article Markdown/ZIP, project HTML ZIPs, and legacy project Markdown/ZIPs. Every mode enters a preview/editor before saving a draft or publishing. HTML imports keep only allow-listed markup; `data-title`, `data-description`, `data-group`, and `data-section` are stored as `ProjectMedia` metadata while the public page renders the sanitized inline HTML and `figcaption`.
+Use the project upload page or **Add project** in the project list. Drop in a ZIP or a single Markdown file, then preview it before saving a draft or publishing. The project importer detects HTML and Markdown automatically. Article uploads still use the separate Markdown/ZIP workflow.
+
+For an [HTML project](static/examples/project-html-README.md), package one UTF-8 `index.html` and its local media at the archive root or inside a single top-level folder. Keep Markdown documents, scripts and stylesheets outside the ZIP. The upload preview, editor preview and public page share responsive styles for the template's layout classes. HTML imports keep only allow-listed markup. The public page renders figures and captions in place, with `data-title`, `data-description`, `data-group` and `data-section` stored as admin-only `ProjectMedia` metadata.
 
 Draft uploads that have not been saved as a Post are persisted automatically in the database (`UploadDraft`), isolated by the logged-in account. Uploading a ZIP, opening a blank editor, or changing media/cover immediately writes the draft; field edits in the preview editor are debounced and autosaved after about 1.6 seconds. After logging out, switching browsers, or logging back in later, the same account can find the draft under “我的草稿” on the upload article/project pages, then continue editing or delete it. Each account keeps at most 8 drafts per type (`UPLOAD_MAX_SESSION_DRAFTS`); older drafts and their staging files are evicted automatically.
 

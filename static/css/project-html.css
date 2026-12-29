@@ -1,0 +1,90 @@
+/* Loaded only for HTML projects. The editor pane can be much narrower than the viewport. */
+.project-custom-content,
+.project-html-preview,
+.post-md-preview-pane {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.project-html-section { margin: 2.5rem 0; }
+.project-html-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  margin: 1.25rem 0;
+}
+@container (min-width: 44rem) {
+  .project-html-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.project-html-grid > * { min-width: 0; }
+.project-html-wide { grid-column: 1 / -1; }
+:is(.project-custom-content, .project-html-preview, .post-md-preview-pane) .project-html-media { margin: 0; }
+:is(.project-custom-content, .project-html-preview, .post-md-preview-pane) figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+:is(.project-custom-content, .project-html-preview, .post-md-preview-pane) video {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  background: #09090b;
+}
+:is(.project-html-preview, .post-md-preview-pane) figcaption,
+:is(.project-custom-content, .project-html-preview, .post-md-preview-pane) .project-html-caption {
+  margin-top: 0.6rem;
+  color: var(--admin-text-muted, var(--color-text-muted));
+  font-size: 0.875rem;
+  line-height: 1.6;
+  text-align: center;
+}
+
+/* Match the public article typography without importing the site's global reset into admin. */
+.project-html-preview,
+body.change-form .post-md-preview-pane {
+  font-size: 1.0625rem;
+  line-height: 1.85;
+}
+:is(.project-html-preview, .post-md-preview-pane) p { margin: 1.25em 0; }
+:is(.project-html-preview, .post-md-preview-pane) :is(h1, h2, h3, h4) {
+  margin: 1.8em 0 0.55em;
+  font-size: 1.05rem;
+  line-height: 1.36;
+}
+:is(.project-html-preview, .post-md-preview-pane) h1 { font-size: 1.75rem; }
+:is(.project-html-preview, .post-md-preview-pane) h2 {
+  margin: 2.2em 0 0.7em;
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid var(--admin-border);
+  font-size: 1.45rem;
+}
+:is(.project-html-preview, .post-md-preview-pane) h3 { font-size: 1.2rem; }
+:is(.project-html-preview, .post-md-preview-pane) a { text-decoration: underline; }
+:is(.project-html-preview, .post-md-preview-pane) :is(ul, ol) {
+  margin: 1.2em 0;
+  padding-left: 1.5em;
+  list-style: revert;
+}
+:is(.project-html-preview, .post-md-preview-pane) li { margin: 0.4em 0; padding-left: 0.15em; }
+:is(.project-html-preview, .post-md-preview-pane) img {
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+}
+:is(.project-html-preview, .post-md-preview-pane) :not(pre) > code {
+  padding: 0.16em 0.38em;
+  border-radius: 5px;
+  background: var(--admin-surface-subtle);
+  font-family: var(--admin-mono);
+  font-size: 0.85em;
+}
+:is(.project-html-preview, .post-md-preview-pane) h2:first-child,
+:is(.project-custom-content, .project-html-preview, .post-md-preview-pane) > :first-child,
+.project-html-grid > div > :first-child { margin-top: 0; }
+@container (width < 44rem) {
+  :is(.project-html-preview, .post-md-preview-pane) h1 { font-size: 1.48rem; }
+  :is(.project-html-preview, .post-md-preview-pane) h2 { font-size: 1.3rem; }
+}

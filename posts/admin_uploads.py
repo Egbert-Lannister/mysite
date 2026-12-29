@@ -45,6 +45,7 @@ from .services import (
     ContentProcessError,
     _CODE_SPAN_RE as _MARKDOWN_CODE_RE,
     _MarkdownImageResolver,
+    detect_project_upload_mode,
     is_safe_path,
     parse_upload_file,
     process_markdown_content,
@@ -1697,21 +1698,27 @@ def admin_project_upload(request):
         return redirect("admin_project_upload")
     if request.method == "POST":
         uploaded = request.FILES.get("upload_file")
-        import_mode = request.POST.get("import_mode", "markdown")
+        import_mode = request.POST.get("import_mode") or "auto"
         if not uploaded:
-            error = "请选择要上传的 ZIP 文件。" if import_mode == "html" else "请选择项目 Markdown 或 ZIP 文件。"
+            error = "请选择要上传的 ZIP 文件。" if import_mode == "html" else "请选择项目 ZIP 或 Markdown 文件。"
         else:
             try:
+                if import_mode == "auto":
+                    import_mode = detect_project_upload_mode(uploaded)
                 if import_mode == "html":
                     parsed = parse_html_project_upload(uploaded)
-                    _check_imported_project_media(parsed)
-                    parsed.update({"category": "projects", "project_status": "active", "project_tech_stack": "", "github_url": "", "demo_url": "", "paper_url": "", "project_featured": False, "project_cover": None, "editor_token": uuid.uuid4().hex})
+                    parsed.update({
+                        "project_status": "active", "project_tech_stack": "", "github_url": "",
+                        "demo_url": "", "paper_url": "", "project_featured": False,
+                    })
                 elif import_mode == "markdown":
                     parsed = parse_upload_file(uploaded, allow_videos=True)
-                    _check_imported_project_media(parsed)
-                    parsed.update({"category": "projects", "mode": "project_upload", "project_media": _package_media(parsed), "project_cover": None, "editor_token": uuid.uuid4().hex})
                 else:
                     raise ValueError("未知的项目导入方式。")
+                _check_imported_project_media(parsed)
+                if import_mode == "markdown":
+                    parsed.update({"mode": "project_upload", "project_media": _package_media(parsed)})
+                parsed.update({"category": "projects", "project_cover": None, "editor_token": uuid.uuid4().hex})
                 _new_draft(request, PROJECT_SESSION_KEY, parsed)
                 return _draft_redirect("admin_project_upload_preview", parsed)
             except (ValueError, OSError, UnicodeError) as exc:

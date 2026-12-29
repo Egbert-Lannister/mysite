@@ -1898,26 +1898,6 @@ html.dark select optgroup {
 }
 
 .project-custom-content { max-width: 72rem; margin: 3rem auto 0; }
-.project-custom-content .project-html-section { margin: 2.5rem 0; }
-.project-custom-content .project-html-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin: 1.25rem 0;
-}
-.project-custom-content .project-html-wide { grid-column: 1 / -1; }
-.project-custom-content .project-html-media { margin: 0; }
-.project-custom-content video {
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  object-fit: contain;
-  background: #09090b;
-}
-.project-custom-content .project-html-caption {
-  color: var(--color-text-muted);
-  font-size: 0.875rem;
-  line-height: 1.6;
-}
 .project-citation {
   max-width: 72rem;
   margin: 3.5rem auto 0;
@@ -2145,8 +2125,7 @@ html[lang="zh-hans"] :is(
   .project-hero-facts dd { margin-top: 0; }
   .project-media-grid,
   .project-media-row,
-  .project-media-row-3,
-  .project-custom-content .project-html-grid { grid-template-columns: 1fr; }
+  .project-media-row-3 { grid-template-columns: 1fr; }
   .project-media-row-3 .project-media-figure:last-child:nth-child(3) {
     grid-column: auto;
     width: 100%;

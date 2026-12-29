@@ -192,7 +192,11 @@ python manage.py loadmd content --namespace personal-archive
 
 ### 后台上传、预览与暂存清理
 
-后台上传分为文章 Markdown/ZIP、项目 HTML ZIP、项目 Markdown/ZIP 三种模式，均先进入预览/编辑，再保存草稿或发布。HTML 项目 ZIP 只保留白名单内容；其 `data-title`、`data-description`、`data-group`、`data-section` 仅作为后台 `ProjectMedia` 元数据，公开页保持内联 HTML/figcaption 展示。Markdown/JPG/PNG 等上传会对图片做格式与内容校验，坏 ZIP 或非法 YAML 会返回可读错误而不会 500。
+在后台选择「上传项目」或项目列表中的「添加项目」，直接选择或拖入 ZIP，再点「上传并预览」。系统自动识别 HTML 和 Markdown，也支持单个 `.md` 文件。预览后可以保存草稿或发布。文章仍使用独立的 Markdown/ZIP 上传入口。
+
+HTML 项目请将唯一的 UTF-8 `index.html` 和它引用的本地素材（如 `assets/demo.gif`）一起压缩，放在根目录或同一个顶层文件夹内。请勿混入 Markdown 正文、脚本或样式表。ZIP 最大 50 MB，正文和图片每个最大 10 MB，视频每个最大 50 MB，最多 50 个媒体文件。
+
+HTML 预览、编辑和公开页共用[项目模板](static/examples/project-page-template.html)的排版样式。`project-html-grid` 在宽屏中分成两栏，空间较小时自动切换到单栏。图片、动画、图注、标题和列表按正文顺序显示。导入仅保留允许的 HTML 标签和属性，移除脚本和自定义样式。`data-title`、`data-description`、`data-group`、`data-section` 仅作为后台 `ProjectMedia` 元数据。详细格式见[打包说明](static/examples/project-html-README.md)。
 
 尚未正式保存的上传草稿会自动持久化到数据库（`UploadDraft`），按当前登录账号隔离：上传 ZIP、打开空白编辑器或调整媒体/封面后会立即写入，编辑页中的字段修改约 1.6 秒防抖自动保存。退出登录、换浏览器或下次重新登录后，用同一账号进入“上传文章”/“上传项目”页，仍可在“我的草稿”列表中找回、继续编辑或删除。每个账号、每种类型最多保留 8 份草稿（`UPLOAD_MAX_SESSION_DRAFTS`）；超过时自动淘汰最久未更新的草稿并清理其暂存素材。
 

@@ -33,7 +33,7 @@ from django.core.cache import caches
 from django.core.cache.backends.locmem import LocMemCache
 from PIL import Image, UnidentifiedImageError
 
-from .services import ZipBudget, _consume_zip_budget, _extract_member, is_safe_path
+from .services import ZipBudget, _consume_zip_budget, _extract_member, _is_macos_metadata_path, is_safe_path
 
 
 ALLOWED_CLASS_NAMES = {
@@ -967,12 +967,16 @@ def parse_html_project_upload(uploaded_file: Any) -> dict[str, Any]:
 
             for info in infos:
                 parts = _archive_parts(info.filename)
-                all_parts.append(parts)
                 mode = (info.external_attr >> 16) & 0o170000
                 if mode == stat.S_IFLNK:
                     raise ValueError(f"ZIP 不支持符号链接: {info.filename}")
                 if info.flag_bits & 0x1:
                     raise ValueError(f"ZIP 不支持加密文件: {info.filename}")
+                # Finder/Explorer metadata counts toward the ZIP budget, but
+                # is never extracted or treated as part of the document tree.
+                if _is_macos_metadata_path(info.filename):
+                    continue
+                all_parts.append(parts)
                 if info.is_dir():
                     continue
                 if info.file_size < 0:

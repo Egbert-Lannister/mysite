@@ -373,4 +373,4 @@ class ProjectAdmin(PostAdmin):
 
     def add_view(self, request, form_url="", extra_context=None):
         from django.shortcuts import redirect
-        return redirect("admin_project_upload_blank")
+        return redirect("admin_project_upload")

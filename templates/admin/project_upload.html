@@ -5,7 +5,7 @@
 {% block extrahead %}{{ block.super }}<link rel="stylesheet" href="{% static 'admin/workflow.css' %}?v=20261222-linear2"><script defer src="{% static 'admin/workflow.js' %}?v=20261222-linear2"></script>{% endblock %}
 {% block content %}
 <div class="workflow-shell !max-w-5xl">
-	<header class="workflow-header"><div><p class="page-eyebrow">Project publishing</p><h1 class="workflow-title">创建项目</h1><p class="workflow-subtitle">选择安全 HTML ZIP，或使用结构化编辑器。两种方式都会先预览，再保存草稿或发布。</p></div><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">返回项目管理</a></header>
+	<header class="workflow-header"><div><p class="page-eyebrow">Project publishing</p><h1 class="workflow-title">创建项目</h1><p class="workflow-subtitle">上传已有项目，或从空白页面开始。预览确认后，再保存草稿或发布。</p></div><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button">返回项目管理</a></header>
 	{% include "admin/_includes/steps.html" with current_step=1 %}
 	{% if session_drafts %}
 	<section class="workflow-panel mt-4 p-4" aria-label="我的上传草稿">
@@ -29,14 +29,25 @@
 
 	<div class="grid lg:grid-cols-2 gap-4 items-start">
 		<form method="post" enctype="multipart/form-data" data-workflow-form class="workflow-panel">
-			{% csrf_token %}<input type="hidden" name="import_mode" value="html">
-			<header class="workflow-panel-header"><p class="page-eyebrow">Option A</p><h2 class="workflow-panel-title">安全 HTML ZIP</h2><p class="workflow-panel-description">导入完整页面和本地媒体，公开展示前自动清理并接管网站样式。</p></header>
+			{% csrf_token %}
+			<header class="workflow-panel-header"><p class="page-eyebrow">Option A</p><h2 class="workflow-panel-title">上传项目文件</h2><p class="workflow-panel-description">直接上传 ZIP，无需解压。系统会自动识别 HTML 或 Markdown 正文。</p></header>
 			<div class="workflow-panel-body">
-				<label for="file-input" class="workflow-label">项目 HTML ZIP <span class="workflow-required">*</span></label>
-				<div class="workflow-dropzone" id="drop-zone"><input id="file-input" name="upload_file" type="file" accept=".zip" required class="admin-input !border-0 !px-0 !bg-transparent"><p id="file-name" class="mt-2 text-sm text-base-600 dark:text-base-300">选择包含 index.html 的 ZIP，或拖拽到此处</p></div>
-				<p class="workflow-help">ZIP 最大 50MB；仅保留白名单 HTML、HTTP/HTTPS 链接和包内图片/视频。脚本、iframe、外部媒体与内联样式会被移除。</p>
-				<div class="flex flex-wrap gap-x-4 gap-y-2 my-4 text-sm"><a href="{% static 'examples/project-page-template.html' %}" download class="font-medium text-primary-700 dark:text-primary-300 underline">下载英文页面模板</a><a href="{% static 'examples/project-html-README.md' %}" download class="font-medium text-primary-700 dark:text-primary-300 underline">查看打包说明</a></div>
-				<button type="submit" class="workflow-button workflow-button-primary w-full" data-pending-label="正在安全解析…">上传并预览 HTML →</button>
+				<label for="file-input" class="workflow-label">项目 ZIP 或 Markdown <span class="workflow-required">*</span></label>
+				<div class="workflow-dropzone" id="drop-zone">
+					<input id="file-input" name="upload_file" type="file" accept=".zip,.md" required aria-describedby="file-name package-help" class="admin-input !border-0 !px-0 !bg-transparent">
+					<p id="file-name" aria-live="polite" class="mt-2 text-sm text-base-600 dark:text-base-300">选择文件或拖拽到这里</p>
+				</div>
+				<div id="package-help">
+					<p class="workflow-help">HTML 项目请将 index.html 和 assets/ 素材目录一起打包。也可上传单个 .md 文件或含 Markdown 正文的 ZIP。</p>
+					<p class="workflow-help">ZIP 最大 50 MB，单个图片或正文最大 10 MB，视频最大 50 MB。</p>
+				</div>
+				<button type="submit" class="workflow-button workflow-button-primary w-full mt-4" data-pending-label="正在解析…">上传并预览 →</button>
+				<details class="mt-4">
+					<summary class="cursor-pointer text-sm font-medium">HTML 排版与打包说明</summary>
+					<p class="workflow-help">将唯一的 index.html 放在压缩包根目录，或把整个项目放进同一个顶层文件夹。图片和视频请使用相对路径，例如 assets/demo.gif。</p>
+					<p class="workflow-help">标题、列表、图注和模板中的分栏布局会保留。脚本、iframe 和自定义样式会被清理，外部媒体无法导入。</p>
+					<div class="flex flex-wrap gap-x-4 gap-y-2 mt-3 text-sm"><a href="{% static 'examples/project-page-template.html' %}" download class="font-medium text-primary-700 dark:text-primary-300 underline">下载英文页面模板</a><a href="{% static 'examples/project-html-README.md' %}" download class="font-medium text-primary-700 dark:text-primary-300 underline">查看打包说明</a></div>
+				</details>
 			</div>
 		</form>
 
@@ -49,10 +60,5 @@
 		</a>
 	</div>
 
-	<details class="workflow-panel mt-4 p-5"><summary class="cursor-pointer min-h-9 flex items-center font-medium">兼容旧 Markdown / ZIP 导入</summary><div class="pt-4"><p class="workflow-panel-description mb-4">继续支持单个 Markdown，或 Markdown + 图片 + MP4/WebM 的 ZIP；导入后进入同一结构化编辑器。</p><form method="post" enctype="multipart/form-data" data-workflow-form>{% csrf_token %}<input type="hidden" name="import_mode" value="markdown"><div class="grid md:grid-cols-[minmax(0,1fr)_auto] gap-3 items-end"><div><label for="markdown-file-input" class="workflow-label">项目 Markdown / ZIP</label><input id="markdown-file-input" name="upload_file" type="file" accept=".md,.zip" required class="admin-input"></div><button type="submit" class="workflow-button" data-pending-label="正在解析…">导入旧格式 →</button></div></form><pre class="whitespace-pre-wrap font-mono text-xs mt-4 p-3 rounded bg-base-50 dark:bg-base-950">project.zip
-├── project.md          # 必需，含 YAML front matter
-├── method.png
-├── framework.png
-└── videos/rt1-seen.mp4</pre></div></details>
 </div>
 {% endblock %}

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.templatetags.static import static
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone, translation
@@ -29,18 +30,22 @@ def png_bytes(size=(8, 6)):
     return stream.getvalue()
 
 
-def html_zip():
+def project_zip(files):
     stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for path, content in files.items():
+            bundle.writestr(path, content)
+    return SimpleUploadedFile("project.zip", stream.getvalue(), content_type="application/zip")
+
+
+def html_zip():
     html = b'''<!doctype html><html lang="en"><head><title>Safe HTML project</title>
 <meta name="description" content="A safely imported research demo"></head><body><main>
 <section class="project-html-section"><h1>Safe project</h1><p>Overview text.</p>
 <script>alert(1)</script><figure data-section="results" data-group="Demo experiment">
 <img src="assets/demo.png" alt="Demo" onerror="alert(2)"><figcaption>Demo evidence</figcaption>
 </figure></section></main></body></html>'''
-    with zipfile.ZipFile(stream, "w") as bundle:
-        bundle.writestr("index.html", html)
-        bundle.writestr("assets/demo.png", png_bytes((11, 7)))
-    return SimpleUploadedFile("project.zip", stream.getvalue(), content_type="application/zip")
+    return project_zip({"index.html": html, "assets/demo.png": png_bytes((11, 7))})
 
 
 def layout_item(orientation="standard", *, video=False, section="results", group="Experiment"):
@@ -175,6 +180,107 @@ class ResearchWorkflowTests(TestCase):
         self.assertNotContains(public, "alert(1)")
         self.assertNotContains(public, "onerror=")
         self.assertNotIn(PROJECT_SESSION_KEY, self.client.session)
+
+    def test_project_add_shows_one_upload_control_and_manual_editor(self):
+        page = self.client.get(reverse("admin:posts_project_add"), follow=True)
+        self.assertRedirects(page, reverse("admin_project_upload"))
+        self.assertContains(page, 'name="upload_file"', count=1)
+        self.assertContains(page, 'accept=".zip,.md"')
+        self.assertContains(page, reverse("admin_project_upload_blank"))
+        self.assertNotIn(PROJECT_SESSION_KEY, self.client.session)
+
+    @override_settings(FILE_UPLOAD_MAX_MEMORY_SIZE=1)
+    def test_direct_html_zip_preserves_layout_and_animation_through_publish(self):
+        gif = io.BytesIO()
+        Image.new("RGB", (12, 8), "red").save(
+            gif, "GIF", save_all=True, append_images=[Image.new("RGB", (12, 8), "blue")], loop=0,
+        )
+        body = (
+            '<section class="project-html-section"><h2>研究与验证</h2>'
+            '<div class="project-html-grid"><figure class="project-html-media">'
+            '<img src="assets/demo.gif" width="520" loading="eager" alt="研究动画">'
+            '<figcaption class="project-html-caption">图 1　研究进程</figcaption></figure>'
+            '<div><p><em>反馈</em><br><strong>下一步</strong></p>'
+            '<ol><li>研究</li><li>验证</li></ol></div></div></section>'
+        )
+        html = (
+            '<!doctype html><html lang="zh-CN"><head><title>Demo</title>'
+            '<meta name="description" content="项目摘要"></head><body>'
+            + body + '<script>badScript()</script></body></html>'
+        )
+        upload = self.client.post(reverse("admin_project_upload"), {
+            "upload_file": project_zip({"index.html": html, "assets/demo.gif": gif.getvalue()}),
+        })
+        self.assertEqual(upload.status_code, 302)
+        data = self.client.session[PROJECT_SESSION_KEY]
+        self.addCleanup(shutil.rmtree, data["staging_dir"], ignore_errors=True)
+        self.assertEqual((data["title"], data["description"]), ("Demo", "项目摘要"))
+        self.assertEqual(data["content"], body)
+        preview = self.client.get(upload.url)
+        asset_url = preview.context["media_items"][0]["preview_url"]
+        self.assertContains(preview, body.replace("assets/demo.gif", asset_url))
+        self.assertEqual(b"".join(self.client.get(asset_url).streaming_content), gif.getvalue())
+        save = self.client.post(upload.url, {
+            "editor_token": data["editor_token"], "_draft_revision": preview.wsgi_request.autosave_revision,
+            "title": data["title"], "description": data["description"], "project_status": "active",
+            "action": "publish",
+        })
+        self.assertEqual(save.status_code, 302)
+        project = Post.objects.get(title="Demo")
+        self.assertEqual(project.project_content_mode, "html")
+        media = project.project_media.get()
+        with media.file.open("rb") as stream:
+            self.assertEqual(stream.read(), gif.getvalue())
+        self.assertEqual(project.content, body.replace("assets/demo.gif", media.file.url))
+        public = self.client.get(project.get_absolute_url())
+        self.assertContains(public, project.content)
+        for page in (preview, self.client.get(save.url), public):
+            self.assertContains(page, static("css/project-html.css"))
+            self.assertNotContains(page, "badScript()")
+
+    def test_auto_detects_wrapped_html_with_system_metadata(self):
+        upload = self.client.post(reverse("admin_project_upload"), {
+            "import_mode": "auto", "upload_file": project_zip({
+                "__MACOSX/demo/._index.html": b"metadata", ".DS_Store": b"", "Thumbs.db": b"",
+                "demo/index.html": '<p>Body</p><img src="assets/demo.png">',
+                "demo/assets/demo.png": png_bytes(),
+            }),
+        })
+        self.assertEqual(upload.status_code, 302)
+        data = self.client.session[PROJECT_SESSION_KEY]
+        self.addCleanup(shutil.rmtree, data["staging_dir"], ignore_errors=True)
+        self.assertEqual(data["mode"], "project_html")
+        self.assertEqual(len(data["project_media"]), 1)
+        self.assertFalse((Path(data["staging_dir"]) / "content" / "__MACOSX").exists())
+
+    def test_default_upload_keeps_markdown_and_nested_zip_support(self):
+        md = b"# Markdown project\n\nBody"
+        for file in (
+            SimpleUploadedFile("project.md", md),
+            project_zip({"demo/project.md": md}),
+            project_zip({"export.zip": project_zip({"project.md": md}).read()}),
+        ):
+            with self.subTest(name=file.name):
+                upload = self.client.post(reverse("admin_project_upload"), {"upload_file": file})
+                self.assertEqual(upload.status_code, 302)
+                data = self.client.session[PROJECT_SESSION_KEY]
+                if data["staging_dir"]:
+                    self.addCleanup(shutil.rmtree, data["staging_dir"], ignore_errors=True)
+                self.assertEqual(data["mode"], "project_upload")
+                self.assertIn("Body", data["content"])
+
+    def test_auto_rejects_ambiguous_broken_and_incomplete_packages_without_a_draft(self):
+        for file, error in (
+            (project_zip({"index.html": "<p>Hi</p>", "project.md": "# Hi"}), "只保留一种正文格式"),
+            (project_zip({"image.png": png_bytes()}), "index.html 或 .md"),
+            (project_zip({"index.html": '<img src="missing.webp">'}), "missing.webp"),
+            (project_zip({"index.html": "<p>Hi</p>", "main.js": "bad()"}), "不支持的文件"),
+            (SimpleUploadedFile("broken.zip", b"broken"), "无效、损坏或不受支持的 ZIP"),
+        ):
+            with self.subTest(error=error):
+                response = self.client.post(reverse("admin_project_upload"), {"upload_file": file})
+                self.assertContains(response, error, status_code=400)
+                self.assertNotIn(PROJECT_SESSION_KEY, self.client.session)
 
     def test_html_save_failure_rolls_back_database_and_storage(self):
         self.upload_html_draft()

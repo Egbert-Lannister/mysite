@@ -12,6 +12,7 @@
 {% block twitter_description %}{{ project.description|default:project.title }}{% endblock %}
 {% block header_progress %}<div id="reading-progress" class="reading-progress" aria-hidden="true"></div>{% endblock %}
 {% block extra_head %}
+{% if is_html_project %}<link rel="stylesheet" href="{% static 'css/project-html.css' %}">{% endif %}
 <script defer src="{% static 'js/article.js' %}?v=20261222-linear2"></script>
 {% endblock %}
 

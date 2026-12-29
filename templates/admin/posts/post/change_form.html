@@ -262,6 +262,7 @@ body.app-posts.model-project.change-form #content {
 	margin-left: auto;
 }
 </style>
+{% if original.project_content_mode == "html" %}<link rel="stylesheet" href="{% static 'css/project-html.css' %}">{% endif %}
 {% endblock %}
 
 {% block form_after %}

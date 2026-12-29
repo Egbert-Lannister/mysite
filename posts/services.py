@@ -786,6 +786,36 @@ def _find_inner_zips(zip_path: Path) -> list[str]:
         ]
 
 
+def detect_project_upload_mode(uploaded_file) -> str:
+    """Inspect the outer directory only. The selected importer validates and extracts once."""
+    if not uploaded_file.name.lower().endswith(".zip"):
+        return "markdown"  # The Markdown importer also rejects unsupported extensions.
+    maximum = getattr(settings, "UPLOAD_MAX_ZIP_SIZE", MAX_ZIP_SIZE)
+    if uploaded_file.size > maximum:
+        raise ValueError(f"ZIP 文件过大，最多 {maximum // 1024 // 1024}MB")
+
+    try:
+        with zipfile.ZipFile(uploaded_file) as bundle:
+            _consume_zip_budget(bundle, ZipBudget())
+            extensions = {
+                Path(info.filename).suffix.lower()
+                for info in bundle.infolist()
+                if not info.is_dir() and not _is_macos_metadata_path(info.filename)
+            }
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, EOFError) as exc:
+        raise ValueError("无效、损坏或不受支持的 ZIP 文件") from exc
+    finally:
+        uploaded_file.seek(0)
+
+    if extensions & {".html", ".htm"}:
+        if ".md" in extensions:
+            raise ValueError("ZIP 同时包含 HTML 和 Markdown，请只保留一种正文格式后重新上传。")
+        return "html"
+    if extensions & {".md", ".zip"}:
+        return "markdown"  # Includes existing nested Notion exports.
+    raise ValueError("ZIP 中未找到项目正文，请加入 index.html 或 .md 文件。")
+
+
 def parse_upload_file(uploaded_file, *, allow_videos: bool = False) -> dict[str, Any]:
     """Stage Markdown/ZIP with shared nested-archive limits and safe asset paths."""
     import tempfile
