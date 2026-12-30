@@ -1,0 +1,9 @@
+{% if translation_unavailable %}
+<p class="body-language-note">
+	{% if LANGUAGE_CODE == 'zh-hans' %}
+		{% if body_language == 'en' %}暂无中文译文，当前显示英文原文。{% else %}暂无英文译文，当前显示中文原文。{% endif %}
+	{% else %}
+		{% if body_language == 'en' %}Chinese translation unavailable. Showing the English original.{% else %}English translation unavailable. Showing the Chinese original.{% endif %}
+	{% endif %}
+</p>
+{% endif %}

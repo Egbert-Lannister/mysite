@@ -8,7 +8,7 @@ from pathlib import Path
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Count, Max, Prefetch, Q
+from django.db.models import Count, Exists, Max, OuterRef, Prefetch, Q
 from django.http import FileResponse, Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.translation import gettext
@@ -16,8 +16,8 @@ from django.views.decorators.http import require_POST
 from taggit.models import TaggedItem
 
 from .admin_uploads import draft_for_preview_token, rewrite_preview_markdown
-from .html_import import render_public_project_html, sanitize_project_html
-from .models import Post, ProjectMedia, Series
+from .html_import import sanitize_project_html
+from .models import Post, PostTranslation, ProjectMedia, Series
 from .project_layout import build_media_sections, layout_media_group
 from .public_queries import PROJECT_ORDER, latest_published, published_page, selected_projects
 from .services import (
@@ -26,6 +26,7 @@ from .services import (
     validate_uploaded_image,
 )
 from .storage import get_private_media_root
+from .translations import localize_cards, localized_detail
 from .utils import needs_katex, render_markdown_with_toc
 
 
@@ -153,6 +154,7 @@ def index(request):
         .prefetch_related(_project_card_prefetch())
     )
     _assign_project_card_images(projects)
+    localize_cards([lead_post, *post_list, *projects], request.LANGUAGE_CODE)
     featured_series = _annotated_series_queryset().filter(is_featured=True).order_by("order")[:3]
 
     return render(request, "index.html", {
@@ -182,6 +184,7 @@ def category_list(request, category: str):
     else:
         posts = published_page(scope, number, indexed_category=True)
         posts.object_list = _cards(posts.object_list, articles_only=True)
+    localize_cards(posts.object_list, request.LANGUAGE_CODE)
     meta = CATEGORY_META.get(category, {"label": category.title(), "desc": ""})
     return render(request, "category.html", {
         "posts": posts,
@@ -195,6 +198,7 @@ def tag_list(request, tag: str):
     qs = _cards(Post.objects.filter(published=True, tags__name__in=[tag])).order_by("-date").distinct()
     paginator = Paginator(qs, 10)
     posts = paginator.get_page(request.GET.get("page"))
+    localize_cards(posts.object_list, request.LANGUAGE_CODE)
     return render(request, "tag.html", {"posts": posts, "tag": tag})
 
 
@@ -205,6 +209,16 @@ def search(request):
     matches = Post.objects.none()
     ordering = ("-date",)
     if query:
+        # Keep one result per post even when both versions match. Private,
+        # incomplete and superseded translations cannot contribute matches.
+        translated_match = Exists(
+            PostTranslation.objects.filter(
+                Q(title__icontains=query) | Q(description__icontains=query),
+                post_id=OuterRef("pk"),
+                source_hash=OuterRef("translation_hash"),
+                status__in=PostTranslation.PUBLIC,
+            ).exclude(language=OuterRef("source_language"))
+        )
         if connection.vendor == "postgresql":
             from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
             vector = (
@@ -219,7 +233,9 @@ def search(request):
                 )
             )
             sq = SearchQuery(query)
-            matches = Post.objects.annotate(rank=SearchRank(vector, sq)).filter(rank__gte=0.05)
+            matches = Post.objects.annotate(rank=SearchRank(vector, sq)).filter(
+                Q(rank__gte=0.05) | translated_match
+            )
             ordering = ("-rank", "-date")
         else:
             matches = Post.objects.filter(
@@ -229,10 +245,12 @@ def search(request):
                 | Q(project_tech_stack__icontains=query)
                 | Q(project_method__icontains=query)
                 | Q(project_experiments__icontains=query)
-                | Q(project_conclusion__icontains=query),
+                | Q(project_conclusion__icontains=query)
+                | translated_match,
             )
     posts = published_page(matches, request.GET.get("page"), ordering=ordering)
     posts.object_list = _cards(posts.object_list)
+    localize_cards(posts.object_list, request.LANGUAGE_CODE)
     return render(request, "search.html", {"posts": posts, "query": query})
 
 
@@ -281,6 +299,7 @@ def _series_cards(series):
 def series_detail(request, slug: str):
     series = get_object_or_404(Series, slug=slug)
     posts = _series_cards(series)
+    localize_cards(posts, request.LANGUAGE_CODE)
     return render(request, "series_detail.html", {
         "series": series,
         "posts": posts,
@@ -288,11 +307,17 @@ def series_detail(request, slug: str):
     })
 
 
+def _reader_detail(request, post, media=None):
+    detail = localized_detail(post, request.LANGUAGE_CODE, media=media)
+    detail["translation_unavailable"] = detail["body_language"] != request.LANGUAGE_CODE
+    return detail
+
+
 def post_detail(request, slug: str):
     post = get_object_or_404(Post.objects.select_related("series"), slug=slug, published=True)
     if post.category == "projects":
-        return redirect("posts:project_detail", slug=post.slug)
-    html, toc_items = render_markdown_with_toc(post.content)
+        return redirect(post.get_absolute_url() + ("?" + request.GET.urlencode() if request.GET else ""))
+    detail = _reader_detail(request, post)
 
     giscus_config = {
         "repo": getattr(settings, "GISCUS_REPO", ""),
@@ -312,6 +337,7 @@ def post_detail(request, slug: str):
         series_posts = list(
             post.series.get_posts().only("series_id", "series_order", "category", "slug", "title")
         )
+        localize_cards(series_posts, request.LANGUAGE_CODE)
         total_posts = len(series_posts)
         current_index = None
         for idx, p in enumerate(series_posts, 1):
@@ -331,9 +357,8 @@ def post_detail(request, slug: str):
     return render(request, "detail.html", {
         "post": post,
         "category_url_name": f"posts:{post.category}_list",
-        "html": html,
-        "needs_katex": needs_katex(html),
-        "toc_items": toc_items,
+        **detail,
+        "needs_katex": needs_katex(detail["html"]),
         "giscus": giscus_config,
         "giscus_enabled": giscus_enabled,
         "series_context": series_context,
@@ -346,25 +371,19 @@ def project_detail(request, slug: str):
     is_structured_project = project.project_content_mode == "structured"
     method_media = []
     framework_media = []
-    sections = []
-    method_html = experiments_html = conclusion_html = ""
-    toc_items = []
-
-    if is_html_project:
-        html = render_public_project_html(project.content)
-    else:
-        html, toc_items = render_markdown_with_toc(project.content)
+    media = list(project.project_media.all()) if is_structured_project else None
+    # Preserve the author's grouping even if two group names translate alike.
+    sections = build_media_sections(media) if media else []
+    detail = _reader_detail(request, project, media)
+    for section in sections:
+        for group in section["groups"]:
+            group["title"] = group["items"][0].group_name or group["title"]
     hero_media = None
     if project.project_cover:
         hero_media = {"url": project.project_cover.url, "title": gettext("Cover: %(title)s") % {"title": project.title}, "description": project.description}
     if is_structured_project:
-        media = list(project.project_media.all())
-        method_html = render_markdown_with_toc(project.project_method)[0] if project.project_method.strip() else ""
-        experiments_html = render_markdown_with_toc(project.project_experiments)[0] if project.project_experiments.strip() else ""
-        conclusion_html = render_markdown_with_toc(project.project_conclusion)[0] if project.project_conclusion.strip() else ""
         method_media = [item for item in media if item.section == "method"]
         framework_media = [item for item in media if item.section == "framework"]
-        sections = build_media_sections(media)
         if not hero_media:
             candidates = framework_media or method_media
             if candidates:
@@ -378,15 +397,13 @@ def project_detail(request, slug: str):
         citation = f"@misc{{{project.slug},\n  title = {{{safe_title}}},\n  year = {{{project.date.year}}},\n  url = {{{citation_url}}}\n}}"
     return render(request, "project_detail.html", {
         "project": project,
-        "html": html,
-        "needs_katex": needs_katex(html, method_html, experiments_html, conclusion_html),
-        "toc_items": toc_items,
+        **detail,
+        "needs_katex": needs_katex(
+            detail["html"], detail["method_html"], detail["experiments_html"], detail["conclusion_html"],
+        ),
         "is_html_project": is_html_project,
         "is_structured_project": is_structured_project,
         "hero_media": hero_media,
-        "method_html": method_html,
-        "experiments_html": experiments_html,
-        "conclusion_html": conclusion_html,
         "method_media_rows": layout_media_group(method_media),
         "framework_media_rows": layout_media_group(framework_media),
         "media_sections": sections,

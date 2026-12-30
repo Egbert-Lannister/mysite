@@ -70,6 +70,7 @@
 		{% include "admin/_includes/research_field.html" with field=form.project_experiments preview_html=experiments_preview_html preview_field="project_experiments" %}
 		{% include "admin/_includes/research_field.html" with field=form.project_conclusion preview_html=conclusion_preview_html preview_field="project_conclusion" %}
 
+		{% include "admin/_includes/translation_options.html" %}
 		<div class="workflow-actions"><a href="{% url 'admin:posts_project_changelist' %}" class="workflow-button" data-continue-later>稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存项目草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布项目</button></div></div>
 	</form>
 </div>

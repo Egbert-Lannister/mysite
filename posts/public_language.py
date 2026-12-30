@@ -12,7 +12,12 @@ class PublicLanguageMiddleware:
         if not request.path_info.startswith('/techblog/'):
             return self.get_response(request)
         language = request.COOKIES.get(settings.LANGUAGE_COOKIE_NAME, 'en')
-        if language not in dict(settings.LANGUAGES):
+        supported = dict(settings.LANGUAGES)
+        # Shared links can select a language for this page, including its header.
+        # Only the existing POST switch updates the reader's preference.
+        if request.GET.get("lang") in supported:
+            language = request.GET["lang"]
+        if language not in supported:
             language = 'en'
         request.LANGUAGE_CODE = language
         with translation.override(language):
@@ -33,4 +38,9 @@ def public_language(request):
         'QR component did not load; use Copy link instead',
         'Unable to create QR code; use Copy link instead',
     )
-    return {'public_js_labels': {label: translation.gettext(label) for label in labels}}
+    context = {'public_js_labels': {label: translation.gettext(label) for label in labels}}
+    if "lang" in request.GET:
+        params = request.GET.copy()
+        del params["lang"]
+        context["language_switch_next"] = request.path + ("?" + params.urlencode() if params else "")
+    return context

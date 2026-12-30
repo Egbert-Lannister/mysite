@@ -29,6 +29,7 @@ from PIL import Image
 from taggit.utils import parse_tags
 
 from .forms import ArticleEditorForm, HtmlProjectEditorForm, MarkdownProjectEditorForm, ProjectEditorForm
+from .translation_jobs import on_publication
 from .html_import import parse_html_project_upload, rewrite_html_asset_urls, sanitize_project_html
 from .models import (
     Post,
@@ -452,7 +453,13 @@ def _draft_redirect(route, data):
     return redirect(_draft_url(route, data))
 
 
-def _saved_redirect(request, pk, route, permissions):
+def _saved_redirect(request, post, route, permissions):
+    pk = post.pk
+    if request.POST.get("action") == "translate" and request.user.has_perm(permissions[1]):
+        if on_publication(post, translate_draft=True, request=request):
+            return redirect("admin_post_translation", pk)
+    if post.auto_translate and post.published:
+        on_publication(post, request=request)
     if any(request.user.has_perm(permission) for permission in permissions):
         return redirect(route, pk)
     return redirect("admin:index")
@@ -1141,6 +1148,8 @@ def _sync_fields(data, fields, request):
     for field in fields:
         data[field] = request.POST.get(field, "").strip()
     data["project_featured"] = "project_featured" in request.POST
+    data["source_language"] = request.POST.get("source_language", "")
+    data["auto_translate"] = "auto_translate" in request.POST
     request.session.modified = True
 
 
@@ -1210,6 +1219,7 @@ _AUTOSAVE_STRUCTURED_FIELDS = (
 
 
 _MEDIA_FIELDS = ("title", "description", "group_name", "section", "order", "include")
+_CHECKBOX_FIELDS = ("project_featured", "include", "auto_translate")
 _MARKDOWN_FIELDS = ("content", "project_method", "project_experiments", "project_conclusion")
 
 
@@ -1226,7 +1236,7 @@ def _draft_fields(data, key):
 def _autosave_targets(data, key, *, include_media=True):
     """Map editable form names to their locations in the current draft only."""
     fields = _draft_fields(data, key)
-    targets = {field: (data, field) for field in fields}
+    targets = {field: (data, field) for field in (*fields, "source_language", "auto_translate")}
     if key == PROJECT_SESSION_KEY:
         targets["project_featured"] = (data, "project_featured")
     if fields in (_AUTOSAVE_ARTICLE_FIELDS, _AUTOSAVE_MARKDOWN_PROJECT_FIELDS):
@@ -1242,7 +1252,7 @@ def _autosave_targets(data, key, *, include_media=True):
 
 def _autosave_value(container, field):
     value = container.get(field)
-    if field in ("project_featured", "include"):
+    if field in _CHECKBOX_FIELDS:
         return "1" if value else "0"
     return "" if value is None else str(value).strip().replace("\r\n", "\n").replace("\r", "\n")
 
@@ -1273,7 +1283,7 @@ def _autosave_patch(request, key, row, data, media_names):
     for name in names:
         container, field = targets[name]
         value = request.POST[name].strip()
-        if field in ("project_featured", "include"):
+        if field in _CHECKBOX_FIELDS:
             value = value != "0"
         elif field in _MARKDOWN_FIELDS:
             value = _normalize_draft_asset_urls(value, key, row.token)
@@ -1289,7 +1299,7 @@ def _legacy_autosave(request, key, data):
     fields = _draft_fields(data, key)
     full = request.POST.get("_autosave_full") == "1" or all(name in request.POST for name in fields)
     for name, (container, field) in _autosave_targets(data, key).items():
-        if field in ("project_featured", "include"):
+        if field in _CHECKBOX_FIELDS:
             if full or name in request.POST or name + "_present" in request.POST:
                 container[field] = name in request.POST
         elif name in request.POST or (full and name in fields):
@@ -1457,6 +1467,7 @@ def _persist_media(data, item, post, storage_names):
 
 def _render_project_editor(request, data, form, *, status=200):
     context = _base_context(request, "HTML 项目预览" if data.get("mode") == "project_html" else "项目预览与编辑")
+    context["can_translate"] = request.user.has_perm("posts.change_project")
     token = str(data.get("editor_token") or "")
     media_items = []
     for item in data.get("project_media", []):
@@ -1687,7 +1698,7 @@ def _markdown_editor(request, data, key=ARTICLE_SESSION_KEY):
         data["content"] = _normalize_draft_asset_urls(data.get("content", ""), key, token)
         data["series"] = request.POST.get("series", "")
         action = request.POST.get("action", "draft")
-        if action not in {"draft", "publish"}:
+        if action not in {"draft", "publish", "translate"}:
             form.add_error(None, "保存操作无效。")
         if form.is_valid() and not form.errors:
             overrides = dict(form.cleaned_data)
@@ -1706,7 +1717,7 @@ def _markdown_editor(request, data, key=ARTICLE_SESSION_KEY):
                 _cleanup_session(request, key)
                 model = "project" if project else "post"
                 return _saved_redirect(
-                    request, post.pk, f"admin:posts_{model}_change",
+                    request, post, f"admin:posts_{model}_change",
                     (f"posts.view_{model}", f"posts.change_{model}"),
                 )
     else:
@@ -1726,6 +1737,7 @@ def _markdown_editor(request, data, key=ARTICLE_SESSION_KEY):
     context.update({
         "data": data, "form": form, "preview_html": preview_html,
         "is_blank_mode": blank, "is_project": project, "kind": kind,
+        "can_translate": request.user.has_perm("posts.change_project" if project else "posts.change_post"),
         "upload_url": reverse(upload_route),
         "autosave_url": reverse(upload_route + "_autosave"),
         "inline_upload_url": reverse(upload_route + "_inline_image"),
@@ -1811,7 +1823,7 @@ def _admin_html_project_preview(request, data):
         form = HtmlProjectEditorForm(request.POST)
         _sync_fields(data, fields, request)
         action = request.POST.get("action", "draft")
-        if action not in {"draft", "publish"}:
+        if action not in {"draft", "publish", "translate"}:
             form.add_error(None, "保存操作无效。")
         if form.is_valid() and not form.errors:
             storage_names = []
@@ -1828,6 +1840,8 @@ def _admin_html_project_preview(request, data):
                         github_url=form.cleaned_data.get("github_url", ""), paper_url=form.cleaned_data.get("paper_url", ""),
                         demo_url=form.cleaned_data.get("demo_url", ""), project_featured=bool(form.cleaned_data.get("project_featured")),
                         project_content_mode="html",
+                        source_language=form.cleaned_data["source_language"],
+                        auto_translate=form.cleaned_data["auto_translate"],
                     )
                     post.full_clean()
                     post.save()
@@ -1849,7 +1863,7 @@ def _admin_html_project_preview(request, data):
                 messages.success(request, f"已{'发布' if post.published else '保存项目草稿'}：{post.title}。HTML 已在公开前清理。")
                 _cleanup_session(request, PROJECT_SESSION_KEY)
                 return _saved_redirect(
-                    request, post.pk, "admin:posts_project_change",
+                    request, post, "admin:posts_project_change",
                     ("posts.view_project", "posts.change_project"),
                 )
             for name in storage_names:
@@ -1941,7 +1955,7 @@ def _legacy_project_editor(request, data):
             return _draft_redirect("admin_project_upload_preview", data)
 
         new_files = form.cleaned_data.get("new_media_files") or []
-        if action in {"add_media", "draft", "publish"} and new_files:
+        if action in {"add_media", "draft", "publish", "translate"} and new_files:
             try:
                 _stage_new_media(data, new_files, form.cleaned_data.get("new_media_section"), form.cleaned_data.get("new_media_group", ""))
                 request.session.modified = True
@@ -1954,7 +1968,7 @@ def _legacy_project_editor(request, data):
             elif "new_media_files" not in form.errors:
                 return _draft_redirect("admin_project_upload_preview", data)
 
-        if action in {"draft", "publish"} and form_valid and not form.errors:
+        if action in {"draft", "publish", "translate"} and form_valid and not form.errors:
             series_name, series_order, series_error = _clean_project_series_fields(data)
             if series_error:
                 form.add_error(None, series_error)
@@ -2079,7 +2093,7 @@ def _legacy_project_editor(request, data):
                     messages.success(request, f"已{'发布' if post.published else '保存项目草稿'}：{post.title}。可继续编辑媒体或查看前台。")
                     _cleanup_session(request, PROJECT_SESSION_KEY)
                     return _saved_redirect(
-                        request, post.pk, "admin:posts_project_change",
+                        request, post, "admin:posts_project_change",
                         ("posts.view_project", "posts.change_project"),
                     )
                 # File storage is not transactional; only remove files written by this failed attempt.
@@ -2090,7 +2104,7 @@ def _legacy_project_editor(request, data):
                         path.unlink(missing_ok=True)
                     except OSError:
                         pass
-        elif action not in {"draft", "publish", "add_media"} and not action.startswith(("remove_media:", "cover_media:")) and action != "clear_cover":
+        elif action not in {"draft", "publish", "translate", "add_media"} and not action.startswith(("remove_media:", "cover_media:")) and action != "clear_cover":
             form.add_error(None, "保存操作无效。")
     else:
         form = ProjectEditorForm(initial=data)

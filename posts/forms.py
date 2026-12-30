@@ -54,6 +54,8 @@ class MultipleFileField(forms.FileField):
 
 
 class BaseContentEditorForm(StyledFormMixin, forms.Form):
+    source_language = Post._meta.get_field("source_language").formfield()
+    auto_translate = Post._meta.get_field("auto_translate").formfield()
     title = forms.CharField(label="标题", max_length=255, required=True)
     slug = forms.SlugField(
         label="URL 别名（slug）", max_length=50, required=False,
@@ -228,7 +230,7 @@ class ProjectModelForm(forms.ModelForm):
             "title", "slug", "description", "project_status", "project_tech_stack", "tags",
             "github_url", "paper_url", "demo_url", "project_cover", "content",
             "project_method", "project_experiments", "project_conclusion", "date",
-            "published", "project_featured", "series", "series_order",
+            "published", "project_featured", "series", "series_order", "source_language", "auto_translate",
         )
         widgets = {
             "description": forms.Textarea(attrs={"rows": 4}),

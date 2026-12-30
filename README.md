@@ -192,6 +192,12 @@ python manage.py cleanup_upload_staging --ttl-hours 72
 
 No cron job or scheduler is installed for this command. The limits are configurable through `UPLOAD_STAGING_TTL_HOURS`, `UPLOAD_MAX_SESSION_DRAFTS`, and `UPLOAD_MAX_PROJECT_MEDIA`.
 
+### Bilingual articles and projects
+
+The upload editor can translate a saved draft or opt into translation on publication. Existing posts support side-by-side review, manual translation and a bulk action for published items. Select rows in the article or project list to show the action bar. The header switch controls the interface, listings and body together. Shared links with `?lang=en` or `?lang=zh-hans` set the language for that page without changing the reader's preference. Public requests only read saved translations.
+
+Run migrations and collect static assets. AI translation uses the existing `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE` and `DEEPSEEK_MODEL` settings. Each batch has a separate `TRANSLATION_TIMEOUT` (60 seconds by default). Jobs run in a background thread after commit. For a dedicated worker, set `TRANSLATION_BACKGROUND_THREAD=False` on the web service and run `python manage.py process_translations --watch` with the same database and provider settings. See the [translation guide](docs/public-language.md).
+
 ### Admin Markdown Editor (Atomic Editor)
 
 Articles and Markdown projects share [Atomic Editor](https://github.com/kenforthewin/atomic-editor) (`0.6.2`, MIT). Legacy structured projects also support it. It is built on CodeMirror 6 and provides Obsidian-style inline live preview while keeping raw Markdown as the single source of truth. The server-side Markdown + bleach preview remains beside or below the editor as the final rendering reference. The editor synchronizes the hidden textarea and dispatches `input` events to trigger upload draft autosave.

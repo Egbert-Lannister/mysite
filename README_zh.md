@@ -217,6 +217,10 @@ python manage.py cleanup_upload_staging --ttl-hours 72
 
 该命令不会由 cron 或任何调度器自动执行。可通过环境/设置调整 `UPLOAD_STAGING_TTL_HOURS`、`UPLOAD_MAX_SESSION_DRAFTS`、`UPLOAD_MAX_PROJECT_MEDIA`。
 
+### 文章和项目中英互译
+
+上传页「双语内容」可选择「保存草稿并用 DeepSeek 翻译」或勾选「发布时自动翻译」。已有内容从编辑页进入「双语对照与编辑」，也可在管理列表勾选后从底部操作栏批量补译。前台页头的「中 / EN」同时切换界面和正文。访客阅读不会调用模型。详见[配置、格式保护和校对流程](docs/public-language.md)。
+
 ### 后台 Markdown 编辑器（Atomic Editor）
 
 后台文章和 Markdown 项目共用 [Atomic Editor](https://github.com/kenforthewin/atomic-editor)（`0.6.2`，MIT）。旧版分段项目也支持此编辑器。它基于 CodeMirror 6，提供 Obsidian 风格的行内即时渲染，原始 Markdown 始终是唯一数据源。编辑器旁或下方的服务端 Markdown + bleach 预览用于核对发布效果。编辑器同步隐藏的 textarea 并派发 `input` 事件以触发上传草稿自动保存。

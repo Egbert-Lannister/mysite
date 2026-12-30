@@ -1194,6 +1194,11 @@ html.dark select optgroup {
   font-size: 1.08rem;
   line-height: 1.78;
 }
+.body-language-note {
+  margin-top: 1rem;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+}
 .article-tags {
   display: flex;
   flex-wrap: wrap;

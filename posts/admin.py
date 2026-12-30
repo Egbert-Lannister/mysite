@@ -20,6 +20,8 @@ from .forms import ProjectMediaModelForm, ProjectModelForm
 from .html_import import sanitize_project_html
 from .models import Post, Project, ProjectMedia, Series
 from .storage import privatize_post_media, publish_post_media
+from .translation_jobs import enqueue, on_publication
+from .translations import translation_status
 
 # ---------------------------------------------------------------------------
 # Unregister and re-register with Unfold styling
@@ -68,26 +70,34 @@ class TagAdmin(BaseTagAdmin, ModelAdmin):
 # ---------------------------------------------------------------------------
 # Post Admin actions
 # ---------------------------------------------------------------------------
-@admin.action(description="发布选中的文章")
+@admin.action(description="发布选中的文章", permissions=["change"])
 def make_published(modeladmin, request, queryset):
     count = 0
     for post in queryset:
         post.published = True
         post.save(update_fields=["published", "updated_at"])
         publish_post_media(post)
+        on_publication(post, request=request)
         count += 1
     modeladmin.message_user(request, f"成功发布 {count} 篇文章")
 
 
-@admin.action(description="设为草稿")
+@admin.action(description="设为草稿", permissions=["change"])
 def make_unpublished(modeladmin, request, queryset):
     count = 0
     for post in queryset:
         post.published = False
         post.save(update_fields=["published", "updated_at"])
         privatize_post_media(post)
+        on_publication(post, request=request)
         count += 1
     modeladmin.message_user(request, f"已将 {count} 篇文章设为草稿")
+
+
+@admin.action(description="用 DeepSeek 补译选中且已发布的内容", permissions=["change"])
+def translate_selected(modeladmin, request, queryset):
+    count = sum(enqueue(obj) for obj in queryset.filter(published=True))
+    modeladmin.message_user(request, f"已提交 {count} 项翻译。草稿、当前已有译文和人工校对内容会跳过。")
 
 
 # ---------------------------------------------------------------------------
@@ -221,10 +231,11 @@ class PostAdmin(ModelAdmin):
     list_filter_submit = True
     search_fields = ("title", "description")
     prepopulated_fields = {"slug": ("title",)}
-    actions = [make_published, make_unpublished]
+    actions = [make_published, make_unpublished, translate_selected]
     date_hierarchy = "date"
     list_per_page = 20
-    readonly_fields = ("content_hash", "created_at", "updated_at")
+    readonly_fields = ("content_hash", "created_at", "updated_at", "translation_link")
+    translation_fieldset = ("双语内容", {"fields": ("source_language", "auto_translate", "translation_link")})
     
     change_form_template = "admin/posts/post/change_form.html"
 
@@ -242,6 +253,7 @@ class PostAdmin(ModelAdmin):
             "fields": ("date", "category", "tags", "published"),
             "description": "标签：多个请用英文逗号分隔；单个标签可含空格。",
         }),
+        translation_fieldset,
         ("系列设置", {
             "fields": ("series", "series_order"),
             "description": "将文章关联到某个系列，并设置系列内排序。",
@@ -263,6 +275,15 @@ class PostAdmin(ModelAdmin):
     @display(description="标题")
     def display_title(self, obj):
         return obj.title
+
+    @display(description="翻译与校对")
+    def translation_link(self, obj):
+        if not obj or not obj.pk:
+            return "保存后可翻译"
+        return format_html(
+            '<a class="text-primary-600 underline" href="{}">{} · 双语对照与编辑 →</a>（使用已保存的原文）',
+            reverse("admin_post_translation", args=[obj.pk]), translation_status(obj),
+        )
     
     @display(
         description="分类",
@@ -310,6 +331,7 @@ class PostAdmin(ModelAdmin):
             publish_post_media(obj)
         else:
             privatize_post_media(obj)
+        on_publication(obj, request=request)
 
 
 @admin.register(Project)
@@ -352,6 +374,7 @@ class ProjectAdmin(PostAdmin):
             "classes": ("wide",),
         }),
         ("发布设置", {"fields": ("date", "published", "project_featured")}),
+        PostAdmin.translation_fieldset,
         ("系统信息", {
             "fields": ("project_content_mode", "content_hash", "created_at", "updated_at"),
             "classes": ("collapse",),
@@ -373,6 +396,7 @@ class ProjectAdmin(PostAdmin):
             ("项目封面（可选）", {"fields": ("project_cover",)}),
             *([] if html else [("系列设置", {"fields": ("series", "series_order"), "classes": ("collapse",)})]),
             ("发布设置", {"fields": ("date", "published", "project_featured")}),
+            PostAdmin.translation_fieldset,
             ("系统信息", {
                 "fields": ("project_content_mode", "content_hash", "created_at", "updated_at"),
                 "classes": ("collapse",),

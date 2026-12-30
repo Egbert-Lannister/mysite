@@ -186,6 +186,7 @@ GISCUS_LANG = 'zh-CN'
 
 # External AI calls are optional admin helpers and must never hold a worker for long.
 AI_REQUEST_TIMEOUT = float(os.environ.get("AI_REQUEST_TIMEOUT", "8"))
+TRANSLATION_BACKGROUND_THREAD = os.environ.get("TRANSLATION_BACKGROUND_THREAD", "true").lower() == "true"
 
 # =============================================================================
 # Django Unfold Admin Configuration

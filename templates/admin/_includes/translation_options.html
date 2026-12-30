@@ -1,0 +1,17 @@
+<section class="workflow-panel mt-4">
+	<header class="workflow-panel-header"><h2 class="workflow-panel-title">双语内容</h2></header>
+	<div class="workflow-panel-body grid sm:grid-cols-2 gap-4 items-start">
+		<div>
+			{% include "admin/_includes/field.html" with field=form.source_language %}
+			<p class="workflow-help">支持中文与英文互译。代码、公式和媒体沿用原文。</p>
+		</div>
+		<div>
+			<label class="inline-flex gap-2 items-center text-sm">{{ form.auto_translate }} {{ form.auto_translate.label }}</label>
+			<p class="workflow-help">{{ form.auto_translate.help_text }}</p>
+			{% if can_translate %}
+			<button type="submit" name="action" value="translate" data-action="translate" data-pending-label="保存中…" class="workflow-button mt-3">保存草稿并用 DeepSeek 翻译</button>
+			<p class="workflow-help">仅发送可翻译文字。翻译后可以逐段校对，草稿不会公开。</p>
+			{% endif %}
+		</div>
+	</div>
+</section>

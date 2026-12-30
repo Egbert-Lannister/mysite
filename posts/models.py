@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from django.utils.text import slugify
 from taggit.managers import TaggableManager
 from PIL import Image
 
-from .storage import DRAFT_PREFIX
+from .storage import DRAFT_MEDIA_URL_PREFIX, DRAFT_PREFIX
 
 
 def generate_unique_slug(title: str, instance_pk: int | None = None) -> str:
@@ -172,6 +173,15 @@ class Post(models.Model):
     )
     category = models.CharField("分类", max_length=32, choices=CATEGORY_CHOICES)
     published = models.BooleanField("已发布", default=True)
+    LANGUAGE_CHOICES = (("zh-hans", "简体中文"), ("en", "English"))
+    source_language = models.CharField(
+        "原文语言", max_length=8, blank=True, choices=(("", "自动识别"), *LANGUAGE_CHOICES),
+    )
+    auto_translate = models.BooleanField(
+        "发布时自动翻译", default=False,
+        help_text="发布或更新原文时将可翻译文字发送给 DeepSeek，译文生成后自动展示。人工校对的版本不会被覆盖。",
+    )
+    translation_hash = models.CharField(max_length=64, blank=True, editable=False)
 
     PROJECT_STATUS_CHOICES = (
         ("active", "进行中"),
@@ -271,9 +281,31 @@ class Post(models.Model):
             return f"[{self.series.title} #{self.series_order}] {self.title}"
         return self.title
 
+    TRANSLATION_FIELDS = (
+        "source_language", "title", "description", "content", "category",
+        "project_content_mode", "project_method", "project_experiments", "project_conclusion",
+    )
+
+    def translation_fingerprint(self, media=None):
+        # Publishing a private draft changes its media prefix, not its text.
+        parts = [getattr(self, key).replace(DRAFT_MEDIA_URL_PREFIX, settings.MEDIA_URL)
+                 for key in self.TRANSLATION_FIELDS]
+        if self.pk and self.category == "projects" and self.project_content_mode == "structured":
+            rows = media if media is not None else self.project_media.only(
+                "title", "description", "group_name",
+            )
+            parts.extend((item.pk, item.title, item.description, item.group_name)
+                         for item in sorted(rows, key=lambda item: item.pk))
+        return compute_content_hash(json.dumps(parts, ensure_ascii=False))
+
     def save(self, *args, **kwargs):
         if not self.slug:
             self.slug = generate_unique_slug(self.title, instance_pk=self.pk)
+        fields = kwargs.get("update_fields")
+        if fields is None or set(fields).intersection(self.TRANSLATION_FIELDS):
+            self.translation_hash = self.translation_fingerprint()
+            if fields is not None:
+                kwargs["update_fields"] = {*fields, "translation_hash"}
         if self.content:
             self.content_hash = compute_content_hash(self.content)
         super().save(*args, **kwargs)
@@ -340,6 +372,34 @@ class Post(models.Model):
 
     def get_series_next(self) -> "Post | None":
         return self._series_neighbor(1)
+
+
+class PostTranslation(models.Model):
+    """Only texts are translated. Markup and media always come from the current Post."""
+
+    STATUSES = (
+        ("queued", "等待翻译"), ("running", "翻译中"), ("ready", "已翻译"),
+        ("manual", "人工校对"), ("failed", "翻译失败"), ("stale", "待更新"),
+    )
+    PUBLIC = ("ready", "manual")
+    post = models.ForeignKey(Post, related_name="translations", on_delete=models.CASCADE)
+    language = models.CharField(max_length=8, choices=Post.LANGUAGE_CHOICES)
+    source_hash = models.CharField(max_length=64)
+    title = models.TextField(blank=True)
+    description = models.TextField(blank=True)
+    originals = models.JSONField(default=list)
+    segments = models.JSONField(default=list)
+    status = models.CharField(max_length=12, choices=STATUSES, db_index=True)
+    is_manual = models.BooleanField(default=False)
+    automatic = models.BooleanField(default=False)
+    allow_draft = models.BooleanField(default=False)
+    error = models.CharField(max_length=500, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("post", "language"), name="unique_post_language"),
+        ]
 
 
 class ProjectManager(models.Manager):
@@ -538,6 +598,22 @@ def _delete_replaced_project_media_file(sender, instance, **kwargs):
 def _delete_deleted_project_media_file(sender, instance, **kwargs):
     if instance.file:
         _delete_unreferenced_file(sender, "file", instance.file.storage, instance.file.name)
+
+
+@receiver(post_save, sender=ProjectMedia)
+@receiver(post_delete, sender=ProjectMedia)
+def _refresh_caption_revision(sender, instance, **kwargs):
+    # A caption-only change must also invalidate a translation in progress.
+    cached = instance._state.fields_cache.get("project")
+    if cached and cached.project_content_mode != "structured":
+        return
+    post = Post.objects.filter(pk=instance.project_id, project_content_mode="structured").first()
+    if post:
+        revision = post.translation_fingerprint()
+        if revision != post.translation_hash:
+            Post.objects.filter(pk=post.pk).update(translation_hash=revision)
+        if cached:
+            cached.translation_hash = revision
 
 
 @receiver(pre_save, sender=Post)

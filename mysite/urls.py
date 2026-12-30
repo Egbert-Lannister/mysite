@@ -13,8 +13,10 @@ from posts.feeds import LatestPostsFeed
 from posts.sitemaps import SITEMAPS
 from posts import views as posts_views
 from posts import admin_uploads
+from posts.translation_admin import translation_editor
 
 urlpatterns = [
+    path("admin/translations/<int:pk>/", admin.site.admin_view(translation_editor), name="admin_post_translation"),
     # Upload routes under /admin/ — wrapped with admin_view for full Unfold context
     path('admin/upload/', admin.site.admin_view(admin_uploads.admin_upload), name='admin_upload'),
     path('admin/upload/autosave/', admin.site.admin_view(admin_uploads.admin_upload_autosave), name='admin_upload_autosave'),

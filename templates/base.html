@@ -34,7 +34,7 @@
 	</script>
 	<link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261222-linear2">
 	<link rel="stylesheet" href="{% static 'css/chinese-font.css' %}?v=20261029">
-	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261222-linear3">
+	<link rel="stylesheet" href="{% static 'css/site.css' %}?v=20261230-language">
 	{{ public_js_labels|json_script:"public-ui-labels" }}
 	<script defer src="{% static 'js/site.js' %}?v=20261222-linear2"></script>
 	{% if needs_katex %}
@@ -83,7 +83,7 @@
 					</form>
 					<form action="{% url 'set_language' %}" method="post" class="language-switch" aria-label="{% translate 'Interface language' %}">
                         {% csrf_token %}
-                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                        <input type="hidden" name="next" value="{{ language_switch_next|default:request.get_full_path }}">
                         <button type="submit" name="language" class="language-toggle"
                             {% if LANGUAGE_CODE == 'zh-hans' %}value="en" aria-label="Switch to English" title="Switch to English"{% else %}value="zh-hans" aria-label="切换为中文" title="切换为中文"{% endif %}>
                             <span class="language-track" aria-hidden="true">

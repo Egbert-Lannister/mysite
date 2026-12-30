@@ -18,6 +18,7 @@
 		{% csrf_token %}
 		<input type="hidden" name="editor_token" value="{{ data.editor_token }}">
 		<input type="hidden" name="_draft_revision" value="{{ request.autosave_revision }}">
+		<button type="submit" name="action" value="draft" data-action="draft" hidden>保存草稿</button>
 		{% if form.non_field_errors %}<div class="workflow-alert" role="alert">{% for error in form.non_field_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
 		<div class="grid xl:grid-cols-2 gap-4 items-start">
 			<section class="workflow-panel"><header class="workflow-panel-header"><h2 class="workflow-panel-title">基本信息</h2></header><div class="workflow-panel-body">
@@ -77,6 +78,7 @@
 				</div>
 			</div>
 		</section>
+		{% include "admin/_includes/translation_options.html" %}
 		<div class="workflow-actions"><a href="{{ list_url }}" class="workflow-button" data-continue-later>稍后继续（保留暂存）</a><span class="workflow-help" data-autosave-status aria-live="polite">编辑后自动保存</span><div class="flex gap-2"><button type="submit" name="action" value="draft" data-action="draft" class="workflow-button" data-pending-label="保存中…">保存草稿</button><button type="submit" name="action" value="publish" data-action="publish" class="workflow-button workflow-button-primary" data-pending-label="发布中…">发布{{ kind }}</button></div></div>
 	</form>
 </div>

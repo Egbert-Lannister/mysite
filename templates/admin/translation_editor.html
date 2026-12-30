@@ -1,0 +1,104 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+{% block content_title %}{% endblock %}
+{% block extrahead %}{{ block.super }}
+<link rel="stylesheet" href="{% static 'admin/workflow.css' %}">
+<link rel="stylesheet" href="{% static 'css/project-html.css' %}">
+<link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
+<script defer src="{% static 'vendor/katex/katex.min.js' %}"></script>
+<script defer src="{% static 'vendor/katex/contrib/auto-render.min.js' %}"></script>
+<script defer src="{% static 'admin/translation-editor.js' %}"></script>
+{% if pending %}<meta http-equiv="refresh" content="5">{% endif %}
+<style>
+.translation-pair {display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:1.25rem; padding:1rem 0; overflow-wrap:anywhere; align-items:start}
+.translation-pair + .translation-pair {border-top:1px solid #8883}
+.translation-pair .original {white-space:pre-wrap; line-height:1.65}
+.translation-pair textarea {min-height:4rem; max-height:32rem; width:100%; resize:vertical; padding:.6rem; line-height:1.6; border:1px solid #8886; border-radius:.4rem; color:inherit; background:transparent; field-sizing:content}
+.translation-pair textarea:focus {outline:2px solid var(--color-primary-500,#647be4)}
+.translation-preview {padding:1.25rem; line-height:1.8; overflow-wrap:anywhere}
+.translation-preview :is(pre,table) {display:block; overflow:auto}
+.translation-preview img {max-width:100%; height:auto}
+.translation-preview :is(h1,h2,h3) {font-size:1.25rem; margin-block:1rem; font-weight:650}
+@media(max-width:720px){.translation-pair{grid-template-columns:minmax(0,1fr);gap:.5rem}}
+</style>
+{% endblock %}
+{% block content %}
+<div class="workflow-shell">
+	<header class="workflow-header">
+		<div><h1 class="workflow-title">{{ title }}</h1><p class="workflow-subtitle">{{ post.title }} · {{ source }} → {{ target }}</p></div>
+		<a href="{{ change_url }}" class="workflow-button">返回原文编辑</a>
+	</header>
+	{% if error %}<div class="workflow-alert" role="alert">{{ error }}</div>{% endif %}
+	<section class="workflow-panel">
+		<div class="workflow-panel-body">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<h2 class="workflow-panel-title" role="status">
+					{% if status == "stale" %}原文有更新，译文待校对{% elif status == "interrupted" %}任务已中断{% elif row %}{{ row.get_status_display }}{% else %}尚未翻译{% endif %}
+				</h2>
+				<form method="post">
+					{% csrf_token %}
+					<input type="hidden" name="source_hash" value="{{ source_hash }}">
+					<input type="hidden" name="revision" value="{{ revision }}">
+					{% if can_generate %}
+					<button type="submit" class="workflow-button workflow-button-primary" name="action" value="generate" {% if not configured %}disabled{% endif %}>{% if status %}重新翻译{% else %}用 DeepSeek 翻译为{{ target }}{% endif %}</button>
+					{% elif pending %}
+					<button type="submit" class="workflow-button" name="action" value="cancel">停止翻译</button>
+					{% elif post.published and status != "stale" %}
+					<a href="{{ post.get_absolute_url }}?lang={{ target_code }}" class="workflow-button" target="_blank" rel="noopener">查看公开译文 ↗</a>
+					{% endif %}
+				</form>
+			</div>
+			{% if pending %}
+			<p class="workflow-help">本页每 5 秒刷新进度。可以先离开，翻译将继续在后台进行。</p>
+			{% else %}
+			{% if status == "failed" %}<p class="workflow-error">{{ row.error }}</p>{% endif %}
+			{% if can_generate %}<p class="workflow-help">{% if configured %}选择 AI 翻译会将可翻译的文字发送给 DeepSeek，已发布内容会自动展示完整译文。{% else %}尚未配置 DEEPSEEK_API_KEY，可以直接手动填写译文。{% endif %}</p>{% endif %}
+			<p class="workflow-help">只编辑文字，段落结构、公式、代码、链接和图片由原文提供。{% if post.published %}保存后译文将同步公开。{% else %}当前为草稿，发布原文后译文才会公开。{% endif %}</p>
+			{% endif %}
+		</div>
+	</section>
+	{% if not pending %}
+	{% if previous %}
+	<details class="workflow-panel mt-4 p-4"><summary>查看上一版本（已保留未改动段落的译文）</summary>
+		{% for old, translation in previous %}<div class="translation-pair"><div>{{ old }}</div><div>{{ translation }}</div></div>{% endfor %}
+	</details>
+	{% endif %}
+	{% if preview %}
+	<details class="workflow-panel mt-4 p-4" id="preview" {% if show_preview %}open{% endif %}>
+		<summary>查看译文排版{% if show_preview %}（尚未保存）{% endif %}</summary>
+		<div class="translation-preview project-custom-content article-content" lang="{{ target_code }}">
+			{% for key, part in preview.items %}{{ part|safe }}{% endfor %}
+		</div>
+	</details>
+	{% endif %}
+	<form method="post" id="translation-editor" class="mt-4">
+		{% csrf_token %}
+		<input type="hidden" name="source_hash" value="{{ source_hash }}">
+		<input type="hidden" name="revision" value="{{ revision }}">
+		<input type="hidden" name="texts">
+		<section class="workflow-panel">
+			<header class="workflow-panel-header"><h2 class="workflow-panel-title">{{ source }}原文 · {{ target }}译文</h2></header>
+			<div class="workflow-panel-body">
+				{% for label, original, text in rows %}
+				<div class="translation-pair">
+					<div>
+						<label for="text-{{ forloop.counter }}" class="workflow-label">{{ label }} · {{ forloop.counter }}</label>
+						<div class="original">{{ original }}</div>
+					</div>
+					<textarea id="text-{{ forloop.counter }}" lang="{{ target_code }}" rows="2" required placeholder="输入{{ target }}译文">{{ text }}</textarea>
+				</div>
+				{% endfor %}
+			</div>
+		</section>
+		<noscript>请启用 JavaScript 后再保存译文。</noscript>
+		<div class="workflow-actions">
+			<span class="workflow-help">保存后自动翻译不会覆盖人工校对的内容。</span>
+			<div class="flex gap-2">
+				<button type="submit" name="action" value="preview" class="workflow-button">预览排版</button>
+				<button type="submit" name="action" value="save" class="workflow-button workflow-button-primary">保存人工译文</button>
+			</div>
+		</div>
+	</form>
+	{% endif %}
+</div>
+{% endblock %}

@@ -1140,6 +1140,10 @@ def process_markdown_content(
                 "date": date, "category": category, "published": published,
                 "series": series_instance, "series_order": series_order,
             }
+            # Consent to send text externally must come from the editor, never YAML.
+            for key in ("source_language", "auto_translate"):
+                if key in overrides:
+                    common_values[key] = overrides[key]
             for field, field_value in common_values.items():
                 setattr(post, field, field_value)
             # Non-project imports never erase project metadata during an explicit update.
