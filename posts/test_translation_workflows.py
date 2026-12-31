@@ -1,12 +1,15 @@
 """Exercise publication, background work, and editorial permissions without network calls."""
 import json
+import sqlite3
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core.management import call_command
-from django.test import Client, TestCase, override_settings
+from django.db import OperationalError, transaction
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -285,6 +288,21 @@ class TranslationAdminTests(DraftMediaPrivacyBase):
         self.assertFalse(PostTranslation.objects.exists())
         self.translator.assert_not_called()
 
+    def test_long_queue_wait_preserves_position_and_stop_button(self):
+        post = Post.objects.create(title="排队", content="正文", category="notes", date=timezone.now())
+        jobs.enqueue(post)
+        waiting_since = timezone.now() - timedelta(hours=1)
+        post.translations.update(updated_at=waiting_since)
+        self.assertFalse(jobs.enqueue(post))
+        self.assertEqual(post.translations.get().updated_at, waiting_since)
+        url = reverse("admin_post_translation", args=[post.pk])
+        page = self.client.get(url)
+        self.assertContains(page, "等待翻译")
+        self.assertContains(page, "停止翻译")
+        self.client.post(url, {"action": "cancel", "source_hash": page.context["source_hash"]})
+        self.assertFalse(jobs.process_one())
+        self.translator.assert_not_called()
+
     def test_admin_post_only_generation_csrf_and_separate_project_permission(self):
         project = Post.objects.create(title="示例", content="项目", category="projects", date=timezone.now())
         url = reverse("admin_post_translation", args=[project.pk])
@@ -307,3 +325,91 @@ class TranslationAdminTests(DraftMediaPrivacyBase):
         self.assertRedirects(client.post(url, {**data, "action": "cancel", "revision": row.updated_at.isoformat()}), url)
         self.assertFalse(jobs.process_one())
         self.translator.assert_not_called()
+
+
+@override_settings(DEEPSEEK_API_KEY="dummy", TRANSLATION_BACKGROUND_THREAD=True)
+class BulkTranslationTests(TransactionTestCase):
+    def setUp(self):
+        self.client.force_login(get_user_model().objects.create_superuser("editor"))
+
+    @staticmethod
+    def busy_error():
+        cause = sqlite3.OperationalError("database is locked")
+        cause.sqlite_errorname = "SQLITE_BUSY"
+        error = OperationalError(str(cause))
+        error.__cause__ = cause
+        return error
+
+    def test_admin_wakes_worker_once_after_the_whole_batch_commits(self):
+        for model, category in (("post", "notes"), ("project", "projects")):
+            with self.subTest(model=model):
+                def create_post(title, *, published=True):
+                    return Post.objects.create(
+                        title=title, category=category, content="正文", date=timezone.now(), published=published,
+                    )
+
+                first, second = create_post("甲"), create_post("乙")
+                draft = create_post("草稿", published=False)
+                reviewed = create_post("人工校对")
+                doc = TranslationDocument(reviewed)
+                save_manual(reviewed, ["Reviewed"] * len(doc.texts), doc.source_hash)
+                url = reverse(f"admin:posts_{model}_changelist")
+                data = {
+                    "action": "translate_selected",
+                    "_selected_action": [first.pk, second.pk, draft.pk, reviewed.pk],
+                }
+                wakeups = []
+
+                def record_wakeup():
+                    queued = PostTranslation.objects.filter(post__category=category, status="queued")
+                    wakeups.append((transaction.get_autocommit(), set(queued.values_list("post_id", flat=True))))
+
+                with patch.object(jobs, "wake_worker", side_effect=record_wakeup):
+                    for _ in range(2):  # Repeating the action must not wake the worker again.
+                        response = self.client.post(url, data, secure=True)
+                        self.assertRedirects(response, url, fetch_redirect_response=False)
+                        self.assertEqual(wakeups, [(True, {first.pk, second.pk})])
+                self.assertFalse(draft.translations.exists())
+                self.assertEqual(reviewed.translations.get().status, "manual")
+
+    @override_settings(TRANSLATION_BACKGROUND_THREAD=False)
+    def test_transient_locks_retry_db_writes_without_repeating_translation(self):
+        post = Post.objects.create(title="测试", content="正文", category="notes", date=timezone.now())
+        with patch.object(jobs, "ensure_fingerprint", side_effect=[self.busy_error(), None]):
+            self.assertEqual(jobs.enqueue_many([post]), (1, False))
+        with (
+            patch.object(provider, "translate_texts", side_effect=translate) as translator,
+            patch.object(Post.objects, "select_for_update", side_effect=[
+                self.busy_error(), Post.objects.select_for_update(),
+            ]),
+        ):
+            jobs.process_one()
+        self.assertEqual(post.translations.get().status, "ready")
+        translator.assert_called_once()
+
+    def test_persistent_lock_reports_partial_success_and_wakes_accepted_jobs(self):
+        posts = [Post.objects.create(title=t, content="正文", category="notes", date=timezone.now())
+                 for t in ("甲", "乙", "丙")]
+        url = reverse("admin:posts_post_changelist")
+        data = {"action": "translate_selected", "_selected_action": [p.pk for p in posts]}
+        with (
+            patch.object(jobs, "wake_worker") as wake,
+            patch.object(jobs, "ensure_fingerprint", side_effect=[None] + [self.busy_error()] * 5),
+            patch("posts.translation_jobs.time.sleep"),
+            self.assertLogs(jobs.logger, level="WARNING"),
+        ):
+            response = self.client.post(url, data, secure=True)
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        notices = list(messages.get_messages(response.wsgi_request))
+        self.assertTrue(any("数据库繁忙，已提交 1 项翻译" in str(msg) for msg in notices))
+        self.assertEqual(PostTranslation.objects.filter(status="queued").count(), 1)
+        wake.assert_called_once()
+
+    @override_settings(DEEPSEEK_API_KEY="")
+    def test_missing_key_reports_configuration_error_without_scheduling(self):
+        post = Post.objects.create(title="测试", content="正文", category="notes", date=timezone.now())
+        response = self.client.post(reverse("admin:posts_post_changelist"), {
+            "action": "translate_selected", "_selected_action": [post.pk],
+        }, secure=True)
+        self.assertTrue(any("DEEPSEEK_API_KEY" in str(msg) for msg in messages.get_messages(response.wsgi_request)))
+        self.assertFalse(PostTranslation.objects.exists())

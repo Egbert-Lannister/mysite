@@ -295,6 +295,7 @@ class _MarkdownImageResolver:
     def __init__(self, temp_dir: Path | None, images: list[Path], md_path: str = "") -> None:
         self.entries: list[_MarkdownImageEntry] = []
         self.exact: dict[str, set[int]] = {}
+        self.literal: dict[str, set[int]] = {}
         self.basenames: dict[str, set[int]] = {}
         seen: set[str] = set()
         normalized_md_path = str(md_path or "").replace("\\", "/")
@@ -326,6 +327,7 @@ class _MarkdownImageResolver:
 
             image_keys: set[str] = set()
             for raw in raw_candidates:
+                self.literal.setdefault(raw, set()).add(index)
                 image_keys.update(_image_path_variants(raw))
             for key in image_keys:
                 self.exact.setdefault(key, set()).add(index)
@@ -340,10 +342,14 @@ class _MarkdownImageResolver:
         ids: set[int] = set()
         for variant in variants:
             ids.update(self.exact.get(variant, ()))
+        if len(ids) > 1:
+            # Compatibility aliases can conflate an encoded space with the
+            # literal characters "%20". A Markdown URL is encoded once.
+            literal = unquote(raw_path.removeprefix("./"))
+            ids = self.literal.get(literal, set())
+            return self.entries[next(iter(ids))] if len(ids) == 1 else None
         if len(ids) == 1:
             return self.entries[next(iter(ids))]
-        if ids:
-            return None
 
         # Compatibility fallback for exports that flatten paths: only accept a
         # basename when it identifies exactly one image in the package.
@@ -498,7 +504,45 @@ def _rewrite_markdown_segment(segment: str, transform: Callable[[str], str | Non
     return _rewrite_raw_html_images(result, transform)
 
 
+def _rewrite_reference_images(content: str, transform: Callable[[str], str | None]) -> str:
+    """Rewrite only definitions which Python-Markdown actually uses for images."""
+    if "![" not in content or "]:" not in content:
+        return content
+    from markdown import markdown
+    from markdown.blockprocessors import ReferenceProcessor
+
+    # Probe a copy with a unique URL per definition. The parser resolves
+    # labels, code examples and duplicate definitions just as it does on site.
+    prefix = uuid.uuid4().hex
+    slots = {}
+
+    def mark(match):
+        start, end = match.span(2)
+        if match[2].startswith("<") and match[2].endswith(">"):
+            start, end = start + 1, end - 1
+        marker = f"{prefix}{start}"
+        slots[marker] = (start, end)
+        return content[match.start():start] + marker + content[end:match.end()]
+
+    probe = ReferenceProcessor.RE.sub(mark, content)
+    if not slots:
+        return content
+    html = markdown(probe, extensions=["fenced_code", "tables"])
+    used = set(re.findall(rf'<img\b[^>]*\bsrc="({prefix}\d+)"', html))
+    parts = []
+    cursor = 0
+    for marker, (start, end) in slots.items():
+        if marker in used:
+            url = transform(content[start:end])
+            if url is not None:
+                parts.extend((content[cursor:start], url))
+                cursor = end
+    parts.append(content[cursor:])
+    return "".join(parts)
+
+
 def _rewrite_markdown_images(content: str, transform: Callable[[str], str | None]) -> str:
+    content = _rewrite_reference_images(content, transform)
     parts = _CODE_SPAN_RE.split(content)
     return "".join(
         part if index % 2 else _rewrite_markdown_segment(part, transform)
@@ -988,6 +1032,7 @@ def process_markdown_content(
     *,
     md_filename: str = "",
     md_path: str = "",
+    front_matter_parsed: bool = False,
     overrides: dict[str, Any] | None = None,
     update_existing: bool = False,
     copied_files: list[Path] | None = None,
@@ -1008,12 +1053,17 @@ def process_markdown_content(
 
     try:
         text = normalize_markdown_text(text)
-        try:
-            meta, body, has_frontmatter = _split_front_matter(text)
-        except ValueError as exc:
-            raise ContentProcessError(str(exc), "content") from exc
-        if not has_frontmatter:
-            warnings.append("未检测到 YAML front matter，已使用手动填写的元数据")
+        if front_matter_parsed:
+            # The upload form contains only the body. Leading horizontal
+            # rules in it must not be interpreted as a second YAML header.
+            meta, body = {}, text
+        else:
+            try:
+                meta, body, has_frontmatter = _split_front_matter(text)
+            except ValueError as exc:
+                raise ContentProcessError(str(exc), "content") from exc
+            if not has_frontmatter:
+                warnings.append("未检测到 YAML front matter，已使用手动填写的元数据")
 
         title = str(value("title", meta.get("title")) or "").strip()
         if not title:

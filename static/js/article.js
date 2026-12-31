@@ -70,13 +70,16 @@
     const progressEl = document.getElementById("reading-progress");
     const primaryArticle = document.querySelector(".article-page, .project-page");
     if (progressEl && primaryArticle) {
+      const header = progressEl.closest(".site-header");
       let ticking = false;
       const syncProgress = () => {
         ticking = false;
         const rect = primaryArticle.getBoundingClientRect();
-        const total = Math.max(1, primaryArticle.offsetHeight - window.innerHeight * 0.55);
-        const scrolled = Math.min(total, Math.max(0, -rect.top));
-        const ratio = Math.min(1, Math.max(0, scrolled / total));
+        const top = header?.offsetHeight || 0;
+        const total = Math.max(1, rect.height - (window.innerHeight - top));
+        const ratio = rect.bottom <= window.innerHeight + 1
+          ? 1
+          : Math.min(1, Math.max(0, (top - rect.top) / total));
         progressEl.style.transform = `scaleX(${ratio.toFixed(4)})`;
       };
       const onScroll = () => {
@@ -87,15 +90,21 @@
       };
       window.addEventListener("scroll", onScroll, { passive: true });
       window.addEventListener("resize", onScroll, { passive: true });
+      if ("ResizeObserver" in window) new ResizeObserver(onScroll).observe(primaryArticle);
       syncProgress();
     }
 
     // 2. KaTeX math rendering
-    document.querySelectorAll(".article-content").forEach((content) => {
+    document.querySelectorAll(".article-content, [data-toc-link]").forEach((content) => {
       if (!window.renderMathInElement) return;
       try {
         window.renderMathInElement(content, {
-          delimiters: [{ left: "$$", right: "$$", display: true }, { left: "\\(", right: "\\)", display: false }, { left: "$", right: "$", display: false }],
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "\\[", right: "\\]", display: true },
+            { left: "\\(", right: "\\)", display: false },
+            { left: "$", right: "$", display: false },
+          ],
           throwOnError: false,
           ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"]
         });
@@ -168,7 +177,12 @@
       ...document.querySelectorAll(
         ".article-content img, .project-hero-visual img, .project-media-frame-image img, .media-diagram img"
       ),
-    ].filter((img) => !img.closest("#qr-code"));
+    ].filter((img) => {
+      if (img.closest("#qr-code")) return false;
+      // Preserve the author's destination for linked logos, badges and downloads.
+      const link = img.closest("a[href]");
+      return !link || (!link.hasAttribute("download") && /\.(png|jpe?g|gif|webp|svg|avif)$/i.test(link.pathname));
+    });
 
     let lightbox = null;
     let lightboxImg = null;
@@ -226,10 +240,7 @@
       if (!lightbox) return;
       if (open && sourceImg) {
         const parentLink = sourceImg.closest("a[href]");
-        const fullSrc = (parentLink && /\.(png|jpe?g|gif|webp|svg)(\?.*)?$/i.test(parentLink.href))
-          ? parentLink.href
-          : (sourceImg.currentSrc || sourceImg.src);
-        lightboxImg.src = fullSrc;
+        lightboxImg.src = parentLink?.href || sourceImg.currentSrc || sourceImg.src;
         const caption = captionForImage(sourceImg);
         lightboxImg.alt = caption;
         lightboxCaption.textContent = caption;
@@ -271,6 +282,11 @@
       } else { tocReturnFocus?.focus(); }
     }
     tocToggle?.addEventListener("click", () => setTocOpen(true));
+    if (tocToggle && tocDialog) {
+      window.matchMedia("(min-width: 1024px)").addEventListener?.("change", (event) => {
+        if (event.matches && tocToggle.getAttribute("aria-expanded") === "true") setTocOpen(false);
+      });
+    }
     tocDialog?.querySelectorAll("[data-toc-close]").forEach((button) => button.addEventListener("click", () => setTocOpen(false)));
     tocDialog?.querySelectorAll("[data-toc-mobile-link]").forEach((link) => link.addEventListener("click", () => setTocOpen(false)));
 

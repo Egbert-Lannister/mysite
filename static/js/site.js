@@ -38,7 +38,9 @@
   });
 
   function menuFocusable() {
-    return mobileMenu ? [...mobileMenu.querySelectorAll("a[href], input, button:not([disabled])")] : [];
+    if (!mobileMenu) return [];
+    return [...mobileMenu.querySelectorAll("a[href], input, button:not([disabled])")]
+      .filter((item) => item.getClientRects().length);
   }
 
   function setMobileMenuOpen(open, { focus = false } = {}) {

@@ -64,10 +64,8 @@ _DROP_WITH_CONTENTS = {
 # HTML5 lets authors omit ``</head>`` (and even ``<body>``).  Both the sanitizer
 # and the metadata parser treat the document head as a dropped container, but
 # they still have to end it at the same places a browser would: body-level
-# markup or non-whitespace text implicitly closes an open head.  ``title``,
-# ``noscript`` and ``template`` may contain nested tags for Python's
-# ``HTMLParser`` (which only treats script/style as CDATA), so inside the head
-# they need their own scope and must not be mistaken for body-level markup.
+# markup or non-whitespace text implicitly closes an open head. Nested tags in
+# ``title``, ``noscript`` and ``template`` must not be mistaken for body markup.
 _HEAD_VOID_TAGS = {"base", "basefont", "bgsound", "link", "meta"}
 _HEAD_SCOPE_TAGS = {"title", "noscript", "template"}
 _HEAD_ALLOWED_TAGS = _HEAD_VOID_TAGS | _HEAD_SCOPE_TAGS
@@ -248,6 +246,13 @@ class _ActiveContentStripper(HTMLParser):
 
 class _ProjectHTMLParser(HTMLParser):
     """Read import metadata and strictly validate original media references."""
+
+    # Newer HTMLParser versions pass tags inside <title> through as text.
+    # Keep the importer's tag callbacks so literal markup is ignored while
+    # escaped text such as &lt;img&gt; is still decoded exactly once.
+    RCDATA_CONTENT_ELEMENTS = tuple(
+        tag for tag in getattr(HTMLParser, "RCDATA_CONTENT_ELEMENTS", ()) if tag != "title"
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)

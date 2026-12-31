@@ -452,6 +452,13 @@ class HTMLProjectUploadTests(SimpleTestCase):
         self.assertTrue((staging / "content" / "assets" / "kept.png").is_file())
         self.assertFalse((staging / "content" / "assets" / "noscript.png").exists())
 
+    def test_title_ignores_markup_but_preserves_escaped_text(self):
+        title = "甲 <strong>项目</strong> &amp; 2 < 3 · &lt;img&gt; &amp;lt; &#x1F680;"
+        result = self.parse(upload({"index.html": document("<p>Body</p>", title=title)}))
+        self.assertEqual(result["title"], "甲 项目 & 2 < 3 · <img> &lt; 🚀")
+        self.assertEqual(result["project_media"], [])
+        self.assertEqual(result["content"].strip(), "<p>Body</p>")
+
     def test_heading_and_figure_metadata_inside_removed_subtrees_are_ignored(self):
         page = (
             '<html><body><template><h1>Hidden heading</h1>'

@@ -1,10 +1,12 @@
 """Database-backed translation jobs. Model requests never run in a web request."""
 import logging
 import threading
+import time
 from datetime import timedelta
+from functools import wraps
 
 from django.conf import settings
-from django.db import close_old_connections, connections, transaction
+from django.db import OperationalError, close_old_connections, connections, transaction
 from django.utils import timezone
 
 from . import translation_provider
@@ -16,8 +18,34 @@ PENDING = ("queued", "running")
 LEASE = timedelta(minutes=25)
 
 
-@transaction.atomic
-def enqueue(post, *, automatic=False, allow_draft=False, source_hash=None):
+def _sqlite_lock(exc):
+    return getattr(exc.__cause__, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+
+
+def _atomic_write(func):
+    """Retry a short database transaction, never the translation request itself."""
+    @wraps(func)
+    def write(*args, **kwargs):
+        started = time.monotonic()
+        for delay in (0.025, 0.075, 0.2, 0.4, None):
+            try:
+                with transaction.atomic():
+                    return func(*args, **kwargs)
+            except OperationalError as exc:
+                # A SQLite reader upgrading to a writer can fail immediately.
+                # Retrying needs a fresh transaction, not another savepoint.
+                if (
+                    delay is None or not _sqlite_lock(exc)
+                    or transaction.get_connection().in_atomic_block
+                    or time.monotonic() - started > 1
+                ):
+                    raise
+                time.sleep(delay)
+    return write
+
+
+@_atomic_write
+def enqueue(post, *, automatic=False, allow_draft=False, source_hash=None, wake=True):
     """Create a single job for the saved revision; never replace human work."""
     current = Post.objects.select_for_update().get(pk=post.pk)
     if not current.published and not allow_draft:
@@ -34,7 +62,8 @@ def enqueue(post, *, automatic=False, allow_draft=False, source_hash=None):
         if row.source_hash == doc.source_hash:
             if row.status == "ready" and row.originals == doc.texts:
                 return False
-            if row.status in PENDING and row.updated_at > timezone.now() - LEASE:
+            # Queued jobs have no heartbeat yet, even when a large batch takes hours.
+            if row.status == "queued" or (row.status == "running" and row.updated_at > timezone.now() - LEASE):
                 return False
             if automatic and row.status == "failed":
                 return False
@@ -49,9 +78,30 @@ def enqueue(post, *, automatic=False, allow_draft=False, source_hash=None):
             "error": "" if configured else "请先配置 DEEPSEEK_API_KEY，再重试。",
         },
     )
-    if configured:
+    if configured and wake:
         transaction.on_commit(wake_worker, robust=True)
     return configured
+
+
+def enqueue_many(posts) -> tuple[int, bool]:
+    """Keep per-post transactions short, but don't start a competing writer mid-batch."""
+    queued = 0
+    try:
+        for post in posts:
+            try:
+                queued += enqueue(post, wake=False)
+            except Post.DoesNotExist:
+                # Deleted after the admin resolved the selection.
+                continue
+    except OperationalError as exc:
+        if not _sqlite_lock(exc):
+            raise
+        logger.warning("Translation queue busy after scheduling %s posts", queued)
+        return queued, True
+    finally:
+        if queued:
+            transaction.on_commit(wake_worker, robust=True)
+    return queued, False
 
 
 def on_publication(post, *, translate_draft=False, request=None):
@@ -105,6 +155,15 @@ def process_one():
             raise _Cancelled
         lease = now
 
+    @_atomic_write
+    def save_result(values):
+        current = Post.objects.select_for_update().get(pk=job.post_id)
+        if current.translation_fingerprint() != job.source_hash:
+            raise _Cancelled
+        if not current.published and not job.allow_draft:
+            raise _Cancelled
+        active().update(updated_at=timezone.now(), **values)
+
     try:
         heartbeat()
         doc = TranslationDocument(Post.objects.get(pk=job.post_id))
@@ -113,14 +172,7 @@ def process_one():
         translated = translation_provider.translate_texts(
             doc.texts, doc.source, doc.target, before_batch=heartbeat,
         )
-        values = doc.values(translated, manual=False)
-        with transaction.atomic():
-            current = Post.objects.select_for_update().get(pk=job.post_id)
-            if current.translation_fingerprint() != job.source_hash:
-                raise _Cancelled
-            if not current.published and not job.allow_draft:
-                raise _Cancelled
-            active().update(updated_at=timezone.now(), **values)
+        save_result(doc.values(translated, manual=False))
     except (_Cancelled, Post.DoesNotExist):
         active().update(status="stale", updated_at=timezone.now())
     except Exception as exc:

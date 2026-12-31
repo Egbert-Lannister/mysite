@@ -39,7 +39,7 @@ def translation_editor(request, pk):
     status = row.status if row else ""
     if row and (row.source_hash != doc.source_hash or (status in row.PUBLIC and row.originals != doc.texts)):
         status = "stale"
-    if status in PENDING and row.updated_at < timezone.now() - LEASE:
+    if status == "running" and row.updated_at <= timezone.now() - LEASE:
         status = "interrupted"
     texts = _prefill(doc, row)
     error = ""

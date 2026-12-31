@@ -11,6 +11,7 @@ import time
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote, unquote
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -172,6 +173,93 @@ class LegacyViewsCleanupTests(TestCase):
             self.assertFalse(hasattr(views, name), name)
         self.assertTrue(callable(views.index))
         self.assertTrue(callable(views.admin_preview_markdown))
+
+
+class MarkdownEditorRoundTripTests(WorkflowFixTestCase):
+    def test_shared_image_and_download_reference_survives_preview_and_publish(self):
+        image = png_bytes("red")
+        response = self.upload_article_zip(
+            "![图][chart] [下载原图][chart]\n\n[chart]: assets/figure.png",
+            [("assets/figure.png", image)],
+        )
+        page = self.client.get(response.url)
+        config = page.context["atomic_editor_config"]
+        url, path = next(iter(config["urlToPath"].items()))
+        self.assertIn(f'src="{url}"', page.context["preview_html"])
+        self.assertIn(f'href="{url}"', page.context["preview_html"])
+        edited = config["sources"]["content"].replace(url, path) + "\n\n修改正文"
+        saved = self.client.post(response.url, article_payload(
+            self.client.session[ARTICLE_SESSION_KEY], content=edited, _draft_revision=page.wsgi_request.autosave_revision,
+        ))
+        self.assertEqual(saved.status_code, 302)
+        post = Post.objects.get()
+        path = f"posts/{post.slug}/figure.png"
+        self.assertEqual((self.media_root / path).read_bytes(), image)
+        page = self.client.get(post.get_absolute_url())
+        self.assertContains(page, f'src="/media/{path}"')
+        self.assertContains(page, f'href="/media/{path}"')
+
+    def test_editor_round_trip_preserves_encoded_zip_image_paths(self):
+        images = [
+            ("assets/figure map.png", png_bytes("red")),
+            ("assets/figure%20map.png", png_bytes("blue")),
+            ("图片/模型 2)#.png", png_bytes("green")),
+        ]
+        markdown = "\n\n".join(f"![图]({quote(path)})" for path, _ in images)
+        for upload, key, payload in (
+            (self.upload_article_zip, ARTICLE_SESSION_KEY, article_payload),
+            (self.upload_project_zip, PROJECT_SESSION_KEY, project_payload),
+        ):
+            with self.subTest(key=key):
+                response = upload(markdown, images)
+                page = self.client.get(response.url)
+                config = page.context["atomic_editor_config"]
+                # Atomic Editor replaces preview URLs when the body is edited.
+                edited = config["sources"]["content"] + "\n\n修改正文"
+                by_path = {path: url for url, path in config["urlToPath"].items()}
+                for path, image in images:
+                    relative = quote("content/" + path)
+                    url = by_path[relative]
+                    self.assertIn(f"![图]({url})", edited)
+                    self.assertEqual(b"".join(self.client.get(url).streaming_content), image)
+                    edited = edited.replace(url, relative)
+                saved = self.client.post(response.url, payload(
+                    self.client.session[key], content=edited, _draft_revision=page.wsgi_request.autosave_revision,
+                ))
+                self.assertEqual(saved.status_code, 302)
+                post = Post.objects.latest("pk")
+                urls = re.findall(r"!\[图\]\(/media/([^)]+)\)", post.content)
+                self.assertEqual(
+                    [(self.media_root / unquote(url)).read_bytes() for url in urls],
+                    [image for _, image in images],
+                )
+
+    def test_uploaded_body_starting_with_horizontal_rules_is_not_reparsed_as_yaml(self):
+        for upload, key, payload, heading in (
+            (self.upload_article_zip, ARTICLE_SESSION_KEY, article_payload, "# 章节标题"),
+            (self.upload_project_zip, PROJECT_SESSION_KEY, project_payload, "项目概览"),
+        ):
+            with self.subTest(key=key):
+                body = f"---\n{heading}\n---\n正文继续"
+                response = upload("---\ntitle: 示例\ncategory: notes\n---\n\n" + body)
+                page = self.client.get(response.url)
+                self.assertEqual(page.context["form"]["content"].value(), body)
+                saved = self.client.post(response.url, payload(
+                    self.client.session[key], _draft_revision=page.wsgi_request.autosave_revision,
+                ))
+                self.assertEqual(saved.status_code, 302)
+                self.assertEqual(Post.objects.latest("pk").content, body)
+
+    def test_blank_editor_still_validates_and_removes_pasted_front_matter(self):
+        url = self.client.get(reverse("admin_upload_blank")).url
+        draft = self.client.session[ARTICLE_SESSION_KEY]
+        invalid = self.client.post(url, article_payload(draft, content="---\ntitle: [\n---\n正文"))
+        self.assertContains(invalid, "YAML front matter 格式无效", status_code=400)
+        saved = self.client.post(url, article_payload(
+            draft, content="---\ntitle: Example\n---\n正文", _draft_revision=invalid.wsgi_request.autosave_revision,
+        ))
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(Post.objects.get().content, "正文")
 
 
 class AssetPreviewMappingTests(WorkflowFixTestCase):

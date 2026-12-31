@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from django.conf import settings
 from django.contrib import admin as django_admin
@@ -655,7 +655,9 @@ def _content_images(data):
 
 def _asset_preview_url(key, token, relative_path):
     route = _ARTICLE_ASSET_ROUTE if key == ARTICLE_SESSION_KEY else _PROJECT_ASSET_ROUTE
-    return reverse(route, kwargs={"token": token, "asset_path": relative_path})
+    url = reverse(route, kwargs={"token": token, "asset_path": relative_path})
+    # Django escapes URL paths, but leaves Markdown delimiters like ')' intact.
+    return quote(url, safe="/%")
 
 
 def _preview_media_context(data, key):
@@ -696,7 +698,8 @@ def _atomic_editor_config(data, key, sources):
                 continue
             url = url_by_abs.get(str(absolute))
             if url:
-                url_to_path[url] = path
+                # This value goes back into a Markdown destination on every edit.
+                url_to_path[url] = quote(path)
     display_sources = {}
     for name, text in (sources or {}).items():
         raw = str(text or "")
@@ -936,9 +939,10 @@ def _serve_draft_asset(request, key, token, asset_path):
     if data is None:
         raise Http404
     allowed = _draft_asset_allowed_paths(data)
-    candidates = {asset_path, unquote(asset_path)}
-    relative = next((path for path in allowed if path in candidates), None)
-    if relative is None:
+    # Django already decoded the URL once. Prefer the literal ZIP entry if
+    # both "a b.png" and "a%20b.png" exist.
+    relative = asset_path if asset_path in allowed else unquote(asset_path)
+    if relative not in allowed:
         raise Http404
     try:
         file_path = _asset_path(data, relative)
@@ -1653,6 +1657,7 @@ def _save_markdown_body(data, overrides, *, project):
             post, _, warnings = process_markdown_content(
                 overrides["content"], _content_images(data), staging,
                 md_filename=data.get("md_filename", ""), md_path=md_path,
+                front_matter_parsed=data.get("has_frontmatter", False),
                 overrides=overrides, private=not overrides["published"], copied_files=copied_files,
             )
             if videos:
@@ -2009,6 +2014,7 @@ def _legacy_project_editor(request, data):
                             overrides["content"], images, staging,
                             md_filename=data.get("md_filename", ""),
                             md_path=md_path,
+                            front_matter_parsed=data.get("has_frontmatter", False),
                             overrides=overrides,
                             copied_files=copied_files,
                             private=(action != "publish"),

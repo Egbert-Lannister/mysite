@@ -402,7 +402,16 @@
         if (!response.ok || !payload.ok) throw new Error(payload.error || "预览失败");
         preview.innerHTML = payload.html;
         if (window.renderMathInElement) {
-          window.renderMathInElement(preview, { delimiters: [{ left: "$$", right: "$$", display: true }, { left: "$", right: "$", display: false }], throwOnError: false, ignoredTags: ["script", "style", "textarea", "pre", "code"] });
+          window.renderMathInElement(preview, {
+            delimiters: [
+              { left: "$$", right: "$$", display: true },
+              { left: "\\[", right: "\\]", display: true },
+              { left: "\\(", right: "\\)", display: false },
+              { left: "$", right: "$", display: false },
+            ],
+            throwOnError: false,
+            ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"]
+          });
         }
         $$("table", preview).forEach((table) => {
           if (table.parentElement.classList.contains("table-scroll")) return;

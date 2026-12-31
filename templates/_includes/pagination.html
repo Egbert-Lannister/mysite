@@ -3,11 +3,11 @@
 {% if posts.has_other_pages %}
 <nav class="mt-8 pt-5 border-t section-rule flex items-center justify-between gap-3 text-sm" aria-label="{% translate "Pagination" %}">
 	{% if posts.has_previous %}
-	<a href="?page={{ posts.previous_page_number }}{% if request.GET.q %}&q={{ request.GET.q|urlencode }}{% endif %}" class="ui-button" rel="prev">← <span class="hidden sm:inline">{% translate "Previous" %}</span></a>
+	<a href="{% querystring page=posts.previous_page_number %}" class="ui-button" rel="prev">← <span class="hidden sm:inline">{% translate "Previous" %}</span></a>
 	{% else %}<span class="ui-button opacity-45" aria-disabled="true">{% translate "← Previous" %}</span>{% endif %}
 	<span class="text-ink-500 dark:text-ink-400 font-mono text-xs" aria-label="{% blocktranslate with current=posts.number total=posts.paginator.num_pages %}Page {{ current }} of {{ total }}{% endblocktranslate %}">{{ posts.number }} / {{ posts.paginator.num_pages }}</span>
 	{% if posts.has_next %}
-	<a href="?page={{ posts.next_page_number }}{% if request.GET.q %}&q={{ request.GET.q|urlencode }}{% endif %}" class="ui-button" rel="next"><span class="hidden sm:inline">{% translate "Next" %}</span> →</a>
+	<a href="{% querystring page=posts.next_page_number %}" class="ui-button" rel="next"><span class="hidden sm:inline">{% translate "Next" %}</span> →</a>
 	{% else %}<span class="ui-button opacity-45" aria-disabled="true">{% translate "Next →" %}</span>{% endif %}
 </nav>
 {% endif %}

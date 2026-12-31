@@ -107,6 +107,33 @@ class MarkdownTextParsingTests(SimpleTestCase):
 
 
 class ImageReferenceRewriteTests(TemporaryMediaMixin, TestCase):
+    def test_image_definitions_follow_markdown_reference_usage(self):
+        source = Path(self.temporary.name) / "images"
+        source.mkdir()
+        files = [source / name for name in ("chart.png", "logo.png", "example.png")]
+        for path in files:
+            path.write_bytes(png_bytes("red"))
+        content = (
+            "![图][Chart] [下载][chart] ![Logo][] [普通链接][link]\n\n"
+            "![远程][remote] `![行内示例][example]`\n\n"
+            "    ![缩进示例][example]\n\n"
+            "```markdown\n![代码示例][example]\n[chart]: example.png\n```\n\n"
+            "[chart]: <chart.png> \"图表标题\"\n"
+            "[logo]: logo.png\n"
+            "[link]: example.png\n"
+            "[example]: example.png\n"
+            "[remote]: https://example.org/chart.png\n"
+        )
+        rewritten, missing = rewrite_image_paths(content, "refs", source, files)
+        self.assertEqual(missing, [])
+        self.assertEqual(
+            rewritten,
+            content.replace("<chart.png>", "</media/posts/refs/chart.png>")
+                   .replace("[logo]: logo.png", "[logo]: /media/posts/refs/logo.png"),
+        )
+        copied = self.media_root / "posts" / "refs"
+        self.assertEqual({p.name for p in copied.iterdir()}, {"chart.png", "logo.png"})
+
     def test_same_basename_images_use_exact_paths_not_last_image(self):
         source = Path(self.temporary.name) / "source"
         (source / "assets").mkdir(parents=True)

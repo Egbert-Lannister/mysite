@@ -350,6 +350,8 @@ body.app-posts.model-project.change-form #content {
 			window.renderMathInElement(container, {
 				delimiters: [
 					{ left: "$$", right: "$$", display: true },
+					{ left: "\\[", right: "\\]", display: true },
+					{ left: "\\(", right: "\\)", display: false },
 					{ left: "$", right: "$", display: false },
 				],
 				throwOnError: false,

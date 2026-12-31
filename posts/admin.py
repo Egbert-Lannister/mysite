@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import Group, User
@@ -20,7 +20,8 @@ from .forms import ProjectMediaModelForm, ProjectModelForm
 from .html_import import sanitize_project_html
 from .models import Post, Project, ProjectMedia, Series
 from .storage import privatize_post_media, publish_post_media
-from .translation_jobs import enqueue, on_publication
+from .translation_jobs import enqueue_many, on_publication
+from .translation_provider import is_configured as translation_is_configured
 from .translations import translation_status
 
 # ---------------------------------------------------------------------------
@@ -96,8 +97,17 @@ def make_unpublished(modeladmin, request, queryset):
 
 @admin.action(description="用 DeepSeek 补译选中且已发布的内容", permissions=["change"])
 def translate_selected(modeladmin, request, queryset):
-    count = sum(enqueue(obj) for obj in queryset.filter(published=True))
-    modeladmin.message_user(request, f"已提交 {count} 项翻译。草稿、当前已有译文和人工校对内容会跳过。")
+    if not translation_is_configured():
+        modeladmin.message_user(request, "未提交翻译，请先配置 DEEPSEEK_API_KEY。", level=messages.ERROR)
+        return
+    count, interrupted = enqueue_many(queryset.filter(published=True))
+    if interrupted:
+        modeladmin.message_user(
+            request, f"数据库繁忙，已提交 {count} 项翻译。请稍后重新勾选这批内容补译，排队和翻译中的任务会跳过。",
+            level=messages.WARNING,
+        )
+        return
+    modeladmin.message_user(request, f"已提交 {count} 项翻译。已跳过草稿、已有任务和已有最新译文或人工校对的内容。")
 
 
 # ---------------------------------------------------------------------------

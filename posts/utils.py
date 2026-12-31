@@ -4,6 +4,10 @@ from html import escape, unescape
 from html.parser import HTMLParser
 
 
+def _has_math_delimiter(text: str) -> bool:
+    return "$" in text or r"\(" in text or r"\[" in text
+
+
 class _MathProbe(HTMLParser):
     """Check ambiguous fragments without treating code samples as formulas."""
 
@@ -23,17 +27,19 @@ class _MathProbe(HTMLParser):
             self.code_depth -= 1
 
     def handle_data(self, text):
-        if not self.code_depth and ("$" in text or r"\(" in text):
+        if not self.code_depth and _has_math_delimiter(text):
             self.found = True
 
 
 def needs_katex(*fragments: str) -> bool:
     """Inspect sanitized public HTML using the delimiters in js/article.js."""
     for html in fragments:
-        if "$" in html or r"\(" in html:
+        if _has_math_delimiter(html):
             if "<pre" not in html and "<code" not in html:
                 return True
-        elif not any(marker in html for marker in ("katex", "&#", "&dollar;", "&bsol;", "&lpar;")):
+        elif not any(marker in html for marker in (
+            "katex", "&#", "&dollar;", "&bsol;", "&lpar;", "&lbrack;", "&lsqb;",
+        )):
             continue
         # Bound the extra parsing work for ambiguous code, entities and
         # pre-rendered KaTeX classes. Large fragments keep the original assets.
@@ -147,57 +153,40 @@ def _unwrap_code_tags_pure_math(html: str) -> str:
     return re.sub(r"<code[^>]*>(.*?)</code>", repl, html, flags=re.DOTALL | re.IGNORECASE)
 
 
-def _protect_math(content: str) -> tuple[str, list[tuple[str, str]]]:
-    """Replace LaTeX math blocks with placeholders before markdown processing.
-    Returns (protected_content, [(placeholder, original), ...])
-    """
-    placeholders = []
-    counter = [0]
+# Split off code so an unmatched delimiter in prose cannot consume a code
+# example. Handle all four math pairs in one pass to avoid nested placeholders.
+_CODE_SPANS = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)")
+_MATH_SPANS = re.compile(
+    r"\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]"
+    r"|\$\$[\s\S]+?\$\$|(?<!\$)\$(?!\$)\s*.+?\s*\$(?!\$)"
+)
 
-    def _make_placeholder(match):
-        original = match.group(0)
-        tag = f"MATHPLACEHOLDER{counter[0]:04d}END"
-        counter[0] += 1
-        placeholders.append((tag, original))
+
+def _protect_math(content: str) -> tuple[str, dict[str, str]]:
+    """Protect TeX before Markdown processes escapes, emphasis and links."""
+    placeholders = {}
+    prefix = "MATHPLACEHOLDER"
+    while prefix in content:
+        prefix += "X"
+
+    def replace(match):
+        tag = f"{prefix}{len(placeholders):04d}END"
+        placeholders[tag] = match[0]
         return tag
 
-    # Protect fenced code blocks first so we don't touch math inside them
-    code_blocks = []
-    def _save_code(m):
-        tag = f"CODEPLACEHOLDER{len(code_blocks):04d}END"
-        code_blocks.append((tag, m.group(0)))
-        return tag
-
-    content = re.sub(r'```[\s\S]*?```', _save_code, content)
-    content = re.sub(r'`[^`\n]+`', _save_code, content)
-
-    # $$...$$ block math (may span lines)
-    content = re.sub(r'\$\$(.+?)\$\$', _make_placeholder, content, flags=re.DOTALL)
-    # $...$ inline math — allow optional spaces after opening / before closing $
-    # (many authors write "$ \Sigma $" or "$\Sigma $"; old regex skipped these so
-    # markdown could corrupt \command, and KaTeX saw broken text nodes.)
-    content = re.sub(
-        r'(?<!\$)\$(?!\$)\s*(.+?)\s*\$(?!\$)',
-        _make_placeholder,
-        content,
-    )
-
-    # Restore code blocks
-    for tag, code in code_blocks:
-        content = content.replace(tag, code)
-
-    return content, placeholders
+    parts = _CODE_SPANS.split(content)
+    for i in range(0, len(parts), 2):
+        parts[i] = _MATH_SPANS.sub(replace, parts[i])
+    return "".join(parts), placeholders
 
 
-def _restore_math(html: str, placeholders: list[tuple[str, str]]) -> str:
-    """Restore LaTeX math from placeholders after markdown processing,
-    wrapping them in elements that KaTeX auto-render can pick up.
-    """
-    for tag, original in placeholders:
-        escaped = (original.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-                   .replace('"', '&quot;').replace("'", '&#x27;'))
-        html = html.replace(tag, escaped)
-    return html
+def _restore_math(text: str, placeholders: dict[str, str], *, as_html: bool) -> str:
+    """Escape for HTML output. TOC labels and slug inputs use plain text."""
+    def restore(match):
+        original = placeholders.get(match[0], match[0])
+        return escape(original) if as_html else original
+
+    return re.sub(r"MATHPLACEHOLDERX*\d+END", restore, text) if placeholders else text
 
 
 _IMAGE_TABLE_RE = re.compile(r"<table>(.*?)</table>", re.IGNORECASE | re.DOTALL)
@@ -306,7 +295,7 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
     from markdown.extensions.fenced_code import FencedBlockPreprocessor, FencedCodeExtension
 
     raw_input = content or ""
-    cache_key = f"md:toc:v3:{hashlib.sha256(raw_input.encode('utf-8')).hexdigest()}"
+    cache_key = f"md:toc:v4:{hashlib.sha256(raw_input.encode('utf-8')).hexdigest()}"
     cached = cache.get(cache_key)
     if cached is not None:
         cached_html, cached_toc = cached
@@ -368,7 +357,9 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
             use_pygments=True,
         ),
         TocExtension(
-            slugify=slugify_header,
+            slugify=lambda text, sep: slugify_header(
+                _restore_math(text, math_placeholders, as_html=False), sep,
+            ),
             toc_depth='1-4',
         ),
     ]
@@ -413,7 +404,7 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
 
     # Restore LaTeX math only after sanitizing; _restore_math escapes HTML
     # metacharacters in the original TeX source.
-    html = _restore_math(html, math_placeholders)
+    html = _restore_math(html, math_placeholders, as_html=True)
 
     # <code>$...$</code> from backtick-wrapped math KaTeX would skip
     html = _unwrap_code_tags_pure_math(html)
@@ -430,7 +421,7 @@ def render_markdown_with_toc(content: str) -> tuple[str, list[dict]]:
         for token in tokens:
             toc_items.append({
                 'anchor': token['id'],
-                'title': unescape(token['name']),
+                'title': _restore_math(unescape(token['name']), math_placeholders, as_html=False),
                 'level': token['level'],
                 'depth': depth,
             })

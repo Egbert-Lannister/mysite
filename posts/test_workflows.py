@@ -32,7 +32,7 @@ from .services import (
     process_markdown_content,
     rewrite_image_paths,
 )
-from .utils import render_markdown_with_toc
+from .utils import needs_katex, render_markdown_with_toc
 
 
 class _AttributeParser(HTMLParser):
@@ -92,6 +92,33 @@ class MarkdownSanitizationTests(SimpleTestCase):
         self.assertIn("<table>", html)
         self.assertIn("highlight", html)
         self.assertIn("$\\alpha_1$", html)
+
+    def test_backslash_math_survives_markdown_and_html_escaping(self):
+        inline = r"\(x_{1}^2 + a * b * c\)"
+        display = "\\[\n" + r"x < y \quad \text{cost \$5}" + "\n\\]"
+        html, _ = render_markdown_with_toc(f"Compare {inline}.\n\n{display}")
+        self.assertIn(inline, html)
+        self.assertIn(display.replace("<", "&lt;"), html)
+        self.assertTrue(needs_katex(html))
+
+    def test_headings_restore_math_in_toc_titles_and_anchors(self):
+        source = r"## **Test** \(x\) &amp; $y$"
+        html, toc = render_markdown_with_toc(source + "\n\n" + source)
+        self.assertNotIn("mathplaceholder", html.lower())
+        self.assertEqual([row["title"] for row in toc], [r"Test \(x\) & $y$"] * 2)
+        self.assertNotEqual(toc[0]["anchor"], toc[1]["anchor"])
+        for row in toc:
+            self.assertIn(f'id="{row["anchor"]}"', html)
+
+    def test_backslash_math_in_code_stays_literal(self):
+        html, _ = render_markdown_with_toc(
+            r"`\(x\)`" + "\n\n~~~text\n" + r"\[x_{2}\]" + "\n~~~"
+        )
+        self.assertIn(r"<code>\(x\)</code>", html)
+        self.assertIn(r"\[x_{2}\]", html)
+        self.assertFalse(needs_katex(html))
+        html, _ = render_markdown_with_toc("Cost $5. Try `echo $USER`.")
+        self.assertIn("<code>echo $USER</code>", html)
 
 
 class TemporaryMediaTestCase(TestCase):
@@ -485,6 +512,9 @@ class PublicProjectAndSeriesTests(TemporaryMediaTestCase):
         project.save()
         self.assertNotContains(self.client.get(project.get_absolute_url()), "vendor/katex/")
         project.content = "<p>&#92;(a+b&#92;)</p>"
+        project.save()
+        self.assertContains(self.client.get(project.get_absolute_url()), static("vendor/katex/katex.min.js"))
+        project.content = r"<p>\[a+b\]</p><code>sample</code>"
         project.save()
         self.assertContains(self.client.get(project.get_absolute_url()), static("vendor/katex/katex.min.js"))
 
